@@ -16,11 +16,11 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     const uint32_t ubStride = (cols + 15U) / 16U * 16U;
     const uint32_t start = Begin(e) + localRow;
     LocalTensor<bfloat16_t> tile{TPosition::VECIN, 0, 65536};
-    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 768};
+    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 256 * 8};
     GlobalTensor<bfloat16_t> source;
     GlobalTensor<int32_t> mapSource;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.packedY) + uint64_t(start) * a.hidden + col);
-    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * 3U);
+    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
     source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
 
@@ -31,7 +31,7 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     SyncFunc<HardEvent::S_MTE2>();
     DataCopyPad(tile, source, DataCopyExtParams{uint16_t(rows), cols * 2U, (a.hidden - cols) * 2U, 0, 0},
                 DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * 3U * 4U, 0, 0, 0},
+    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * a.mapStride * 4U, 0, 0, 0},
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
     SyncFunc<HardEvent::MTE2_S>();
     SyncFunc<HardEvent::MTE2_MTE3>();
@@ -40,17 +40,17 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     // such run as a strided DMA. A peer change or an irregular stride starts
     // a new run; the remote address of each route stays the same.
     auto routeAt = [&](uint32_t row) __aicore__ -> uint64_t {
-        return uint64_t(maps.GetValue(row * 3U + 1U)) * a.topk + maps.GetValue(row * 3U + 2U);
+        return uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
     };
     uint32_t row = 0;
     while (row < rows) {
-        const uint32_t rank = maps.GetValue(row * 3U);
+        const uint32_t rank = maps.GetValue(row * a.mapStride);
         const uint64_t remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
         do {
             const uint32_t first = row++;
             const uint64_t route = routeAt(first);
             uint32_t gap = 0;
-            if (row < rows && uint32_t(maps.GetValue(row * 3U)) == rank) {
+            if (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank) {
                 const uint64_t next = routeAt(row);
                 if (next > route) {
                     const uint64_t step = next - route;
@@ -59,7 +59,8 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
                         gap = static_cast<uint32_t>(gapBytes);
                         ++row;
                         uint64_t expected = next + step;
-                        while (row < rows && uint32_t(maps.GetValue(row * 3U)) == rank && routeAt(row) == expected) {
+                        while (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank &&
+                               routeAt(row) == expected) {
                             ++row;
                             expected += step;
                         }
@@ -72,7 +73,7 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
             target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             DataCopyPad(target, tile[first * ubStride],
                         DataCopyExtParams{static_cast<uint16_t>(row - first), cols * 2U, 0, gap, 0});
-        } while (row < rows && uint32_t(maps.GetValue(row * 3U)) == rank);
+        } while (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank);
     }
     // One completion per tile, never the old read/write/wait per token.
     SyncFunc<HardEvent::MTE3_S>();
@@ -80,14 +81,14 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
 
 __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums)
 {
-    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 24};
+    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 8 * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, 135680, 128};
     GlobalTensor<int32_t> mapSource;
-    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * 3U);
+    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     SyncFunc<HardEvent::S_MTE2>();
-    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * 3U * 4U, 0, 0, 0},
+    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * a.mapStride * 4U, 0, 0, 0},
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
     SyncFunc<HardEvent::MTE2_S>();
 
@@ -100,12 +101,13 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
         uint32_t lastRank = 0xffffffffU;
         uint64_t remoteBase = 0;
         for (uint32_t row = 0; row < rows; ++row) {
-            const uint32_t rank = maps.GetValue(row * 3U);
+            const uint32_t rank = maps.GetValue(row * a.mapStride);
             if (rank != lastRank) {
                 remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
                 lastRank = rank;
             }
-            const uint64_t route = uint64_t(maps.GetValue(row * 3U + 1U)) * a.topk + maps.GetValue(row * 3U + 2U);
+            const uint64_t route =
+                uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
             GlobalTensor<float> target;
             target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(remoteBase + peer.dp + route * 4U));
             target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -124,13 +126,13 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
     uint32_t lastRank = 0xffffffffU;
     uint64_t remoteBase = 0;
     for (uint32_t row = 0; row < rows; ++row) {
-        const uint32_t rank = maps.GetValue(row * 3U);
+        const uint32_t rank = maps.GetValue(row * a.mapStride);
         if (rank != lastRank) {
             remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
             lastRank = rank;
         }
-        const uint32_t token = maps.GetValue(row * 3U + 1U);
-        const uint32_t slot = maps.GetValue(row * 3U + 2U);
+        const uint32_t token = maps.GetValue(row * a.mapStride + 1U);
+        const uint32_t slot = maps.GetValue(row * a.mapStride + 2U);
         const uint64_t route = uint64_t(token) * a.topk + slot;
         GlobalTensor<uint16_t> target;
         target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(remoteBase + peer.dp + route * 2U));

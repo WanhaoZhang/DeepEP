@@ -27,8 +27,7 @@ struct WorkspaceInfo {
     GM_ADDR activationQuantScalePtr;
     GM_ADDR expertRevTokenNumsPtr;
     GM_ADDR metaInfoPtr;
-    GM_ADDR savedDispatchDataPtr{nullptr};
-    GM_ADDR savedDispatchScalePtr{nullptr};
+    GM_ADDR savedDispatchBf16Ptr{nullptr};
     GM_ADDR savedRoutesPtr{nullptr};
     GM_ADDR savedGateUpPtr{nullptr};
     uint64_t savedPlaneRows = 0;

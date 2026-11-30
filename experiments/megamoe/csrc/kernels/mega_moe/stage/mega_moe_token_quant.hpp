@@ -5,6 +5,7 @@
 #define MEGA_MOE_TOKEN_QUANT_H
 
 #include "../common/mega_moe_mxfp8_utils.hpp"
+#include "../common/mega_moe_shared_bf16_args.hpp"
 #include "../common/mega_moe_utils.hpp"
 
 namespace MegaMoeImpl {
@@ -64,6 +65,8 @@ __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProc
         if constexpr (Std::IsSame<TopkWeightsType, bfloat16_t>::value) {
             LocalTensor<TopkWeightsType> weightBf16Tmp =
                 scratch.mxTempTensor.template ReinterpretCast<TopkWeightsType>();
+            // The previous token uses the same MX exponent scratch on the Vector pipe.
+            SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
             DataCopyPad(weightBf16Tmp, weightGm,
                         {1U, static_cast<uint32_t>(params.tilingData->topK * sizeof(TopkWeightsType)), 0U, 0U, 0U},
                         {false, 0U, 0U, 0U});
@@ -121,7 +124,7 @@ template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typ
           bool TopkWeightsPrefetch>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,
                                            const Params& params, const QuantProcessConfig& config,
-                                           QuantProcessScratch<ActivationType>& scratch)
+                                           QuantProcessScratch<ActivationType>& scratch, SharedMXPair sharedX = {})
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -137,10 +140,18 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     }
     GlobalTensor<bfloat16_t> srcGlobalTensor;
     GlobalTensor<uint8_t> dstGlobalTensor;
+    GlobalTensor<uint8_t> sharedData, sharedScales;
+    if (sharedX.data) {
+        sharedData.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
+        sharedScales.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
+    }
     srcGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr) +
                                     static_cast<uint64_t>(tokenRange.start) * hiddenDim);
+    const bool rawDispatch = TopkWeightsPrefetch && params.tilingData->bf16Dispatch;
+    const uint32_t wireBytes =
+        rawDispatch ? Bf16DispatchLayout(hiddenDim, common.topK).wireBytes : config.quantTokenScaleAlignBytes;
     dstGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr) +
-                                    static_cast<uint64_t>(tokenRange.start) * config.quantTokenScaleAlignBytes);
+                                    static_cast<uint64_t>(tokenRange.start) * wireBytes);
     DataCopyParams xCopyInParams = {1U, static_cast<uint16_t>(hiddenDim * sizeof(bfloat16_t)), 0U, 0U};
     DataCopyPadParams xCopyInPadParams{true, 0, 0, 0};
     DataCopyExtParams xCopyOutParams = {1U, config.quantTokenScaleAlignBytes, 0U, 0U, 0U};
@@ -170,6 +181,22 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         __ubuf__ int8_t* outDataAddr = (__ubuf__ int8_t*)xOutTensor.GetPhyAddr();
         __ubuf__ uint16_t* mxScaleAddr = (__ubuf__ uint16_t*)xOutTensor[config.quantTokenAlignBytes].GetPhyAddr();
 
+        if (rawDispatch) {
+            const uint64_t rowOffset = static_cast<uint64_t>(index) * wireBytes;
+            const uint32_t rawBytes = hiddenDim * sizeof(bfloat16_t);
+            SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID2>();
+            SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+            DataCopyPad(dstGlobalTensor[rowOffset], xInTensor.template ReinterpretCast<uint8_t>(),
+                        {1U, rawBytes, 0U, 0U, 0U});
+            DataCopyPad(dstGlobalTensor[rowOffset + rawBytes],
+                        xOutTensor[config.quantTokenAlignBytes + config.quantScaleAlignBytes]
+                            .template ReinterpretCast<uint8_t>(),
+                        {1U, common.topK * 4U, 0U, 0U, 0U});
+            if (!sharedX.data) {
+                SetFlag<HardEvent::MTE3_MTE2>(event);
+                continue;
+            }
+        }
         if constexpr (QuantMode == E2M1_QUANT) {
             Quant::ComputeMaxExp(srcAddr, maxExpAddr, hiddenDim);
             Quant::ComputeScale<QuantOutType>(maxExpAddr, mxScaleAddr, halfScaleAddr,
@@ -183,8 +210,16 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         SetFlag<AscendC::HardEvent::V_MTE3>(event);
         WaitFlag<AscendC::HardEvent::V_MTE3>(event);
         auto xOutBytesTensor = xOutTensor.template ReinterpretCast<uint8_t>();
-        DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutBytesTensor,
-                    xCopyOutParams);
+        if (!rawDispatch) {
+            DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * wireBytes], xOutBytesTensor, xCopyOutParams);
+        }
+        if (sharedX.data) {
+            const uint64_t row = tokenRange.start + index;
+            const uint32_t scales = hiddenDim / 32U;
+            DataCopyPad(sharedData[row * hiddenDim], xOutBytesTensor, {1U, hiddenDim, 0U, 0U, 0U});
+            DataCopyPad(sharedScales[row * scales], xOutBytesTensor[config.quantTokenAlignBytes],
+                        {1U, scales, 0U, 0U, 0U});
+        }
         SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
     }
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);

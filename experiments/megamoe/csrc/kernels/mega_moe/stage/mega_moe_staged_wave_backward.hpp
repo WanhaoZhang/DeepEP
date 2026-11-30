@@ -57,15 +57,19 @@ MEGAMOE_BWD_WAVE_HD inline void VisitCanonicalPeerRows(const Prefix& prefix, uin
     }
 }
 
+}  // namespace MegaMoeBF16Impl
+
+namespace MegaMoeImpl {
 // Waves count complete expert-local M tiles. A short expert can finish in
 // the same logical wave in which the next expert starts, with separate flags.
-struct BackwardWavePlan {
-    static constexpr uint32_t tileM = 128;
+template <uint32_t TileRows>
+struct StagedBackwardWavePlan {
+    static constexpr uint32_t tileM = TileRows;
     uint32_t rows, tiles, groups, pivot, firstTile, cores;
     uint32_t chunkTiles, chunks, lastChunkTiles;
 
-    MEGAMOE_BWD_WAVE_HD constexpr BackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
-                                                   uint32_t precedingTiles, uint32_t chunkSize = 1)
+    MEGAMOE_BWD_WAVE_HD constexpr StagedBackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
+                                                         uint32_t precedingTiles, uint32_t chunkSize = 1)
         : rows(m),
           tiles(m / tileM + (m % tileM != 0)),
           groups(MegaMoeImpl::WaveGroups(workers, (uint64_t(n) + 255U) / 256U, 0, 2, false)),
@@ -87,7 +91,7 @@ struct BackwardWavePlan {
         if (rows <= groups * tileM) return 1U;
         uint32_t begin = 0, maxRows = 0;
         // Use node-sized source ranges only for a multi-node EP group. The
-        // canonical 128-row tiles and their addresses are independent of visit order.
+        // canonical M tiles and their addresses are independent of visit order.
         const uint32_t stride =
             ranksPerNode > 0 && ranksPerNode < sources && sources % ranksPerNode == 0 ? ranksPerNode : 1U;
         for (uint32_t first = 0; first < sources && begin < rows; first += stride) {
@@ -180,5 +184,9 @@ struct BackwardWavePlan {
         }
     }
 };
+}  // namespace MegaMoeImpl
+
+namespace MegaMoeBF16Impl {
+using BackwardWavePlan = MegaMoeImpl::StagedBackwardWavePlan<128>;
 }  // namespace MegaMoeBF16Impl
 #undef MEGAMOE_BWD_WAVE_HD

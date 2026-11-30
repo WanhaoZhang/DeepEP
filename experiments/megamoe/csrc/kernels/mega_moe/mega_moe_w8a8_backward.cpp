@@ -27,7 +27,8 @@ __schedmode__(1) __global__
         AscendC::TPipe pipe;
         MegaMoeTrainW8A8::FusedTrain(params, capture).Backward();
     } else {
-        MegaMoeTrainW8A8::FusedTrain(params, capture).Backward();
+        Catlass::Arch::Resource<MegaMoeTrainW8A8::Arch> resource;
+        MegaMoeTrainW8A8::FusedTrain(params, capture, &resource).Backward();
     }
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

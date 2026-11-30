@@ -8,7 +8,7 @@ __aicore__ inline uint32_t FusedTrain::SourceRow(uint32_t e, uint32_t source) co
     const uint32_t begin = Begin(e);
     while (lo < hi) {
         const uint32_t mid = lo + (hi - lo) / 2;
-        if (uint32_t(I32(a.maps, uint64_t(begin + mid) * 3)) < source)
+        if (uint32_t(I32(a.maps, uint64_t(begin + mid) * a.mapStride)) < source)
             lo = mid + 1;
         else
             hi = mid;
@@ -16,7 +16,7 @@ __aicore__ inline uint32_t FusedTrain::SourceRow(uint32_t e, uint32_t source) co
     return lo;
 }
 
-__aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping)
+__aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote)
 {
     const uint32_t begin = Begin(e);
     const uint64_t raw = a.deff + uint64_t(begin + first) * a.hidden * 2;
@@ -29,10 +29,12 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     mg.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     uint32_t lastSource = 0xffffffffU;
     uint64_t remoteBase = 0;
-    for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += 256) {
-        const uint32_t count = rows - mapBegin < 256 ? rows - mapBegin : 256;
+    const uint32_t mapBatch = 768 / a.mapStride;
+    for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
+        const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
         SyncFunc<HardEvent::S_MTE2>();
-        DataCopyPad(maps, mg[uint64_t(begin + first + mapBegin) * 3], DataCopyExtParams{1, count * 12, 0, 0, 0},
+        DataCopyPad(maps, mg[uint64_t(begin + first + mapBegin) * a.mapStride],
+                    DataCopyExtParams{1, count * a.mapStride * 4U, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
         // Feature groups are contiguous within each route. Quantize the
@@ -45,10 +47,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             constexpr uint32_t slotElements = (128 * 1024 - secondSlot) / sizeof(bfloat16_t);
             const bool prefetch = a.saveMode == kSaveMxFp8 && a.hidden <= slotElements;
             const uint32_t batchLimit = (prefetch ? slotElements : 32768) / a.hidden;
+            const uint32_t prefetchRows = remote ? (batchLimit + 1U) / 2U : batchLimit;
             const auto loadRows = [&](LocalTensor<bfloat16_t> input, uint32_t row, uint32_t batch) __aicore__ {
                 for (uint32_t r = 0; r < batch; ++r) {
-                    const uint32_t source = maps.GetValue((row + r) * 3);
-                    const uint32_t token = maps.GetValue((row + r) * 3 + 1);
+                    const uint32_t source = maps.GetValue((row + r) * a.mapStride);
+                    const uint32_t token = maps.GetValue((row + r) * a.mapStride + 1);
                     if (source != lastSource) {
                         remoteBase = reinterpret_cast<uint64_t>(Peer(source, peer.xq));
                         lastSource = source;
@@ -70,7 +73,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 const uint32_t next = row + batch;
                 const uint32_t nextCount = count - next < batchLimit ? count - next : batchLimit;
                 LocalTensor<bfloat16_t> other{TPosition::VECIN, slot ? 0U : secondSlot, slotElements};
-                if (prefetch && nextCount) loadRows(other, next, nextCount);
+                const uint32_t early = nextCount < prefetchRows ? nextCount : prefetchRows;
+                if (prefetch && early) loadRows(other, next, early);
                 GlobalTensor<bfloat16_t> dst;
                 dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(raw) + uint64_t(mapBegin + row) * a.hidden);
                 dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -79,6 +83,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                                    uint64_t(first + mapBegin + row) * a.hidden, true);
                 if (nextCount) {
                     if (prefetch) {
+                        // Issue the rest after quantization, preserving the input batch and its scale groups.
+                        if (early < nextCount) loadRows(other[early * a.hidden], next + early, nextCount - early);
                         input = other;
                         slot ^= 1;
                     } else {
@@ -92,7 +98,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             continue;
         }
         for (uint32_t row = 0; row < count; ++row) {
-            const uint32_t source = maps.GetValue(row * 3), token = maps.GetValue(row * 3 + 1);
+            const uint32_t source = maps.GetValue(row * a.mapStride), token = maps.GetValue(row * a.mapStride + 1);
             if (source != lastSource) {
                 remoteBase = reinterpret_cast<uint64_t>(Peer(source, peer.xq));
                 lastSource = source;

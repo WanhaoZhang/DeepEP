@@ -70,11 +70,10 @@ using Gemm = Catlass::Gemm::Kernel::MxMatmulTla<Mmad, void, Scheduler>;
 // Constructing/destroying a TPipe after cross-core publication resets shared
 // execution state; ordinary W8A8 constructs its resources before routing.
 class FullKGemm {
-    Catlass::Arch::Resource<Arch> resource;
     Mmad mm;
 
 public:
-    __aicore__ inline FullKGemm() : mm(resource) {}
+    __aicore__ inline explicit FullKGemm(Catlass::Arch::Resource<Arch>& resource) : mm(resource) {}
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0)
     {
@@ -126,6 +125,7 @@ public:
     }
 };
 struct VectorNoGemm {
+    __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0) {}
 };
 using KernelGemm = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm, VectorNoGemm>;

@@ -22,6 +22,8 @@ using namespace AscendC;
 
 struct TokenUnpermuteConfig {
     AivJobContext job;
+    uint64_t sharedOutput = 0;
+    __gm__ int32_t* sharedDownReady = nullptr;
     uint32_t quantTokenSizeBytes;
     uint32_t fullTokenChunkJobCount;
     MegaMoeUnpermuteBufferConfig fullTokenChunkConfig;
@@ -183,6 +185,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
+    int32_t readyGroup = -1;
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
         AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, scratch, tokenIdx, localIdx,
@@ -193,6 +196,30 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
         }
         WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
         Cast(scratch.dataResTensor, scratch.dataResFp32Tensor, RoundMode::CAST_RINT, common.tokenHiddenDim);
+        if (context.sharedOutput) {
+            const int32_t group = tokenIdx / 256;
+            if (context.sharedDownReady && readyGroup != group) {
+                WaitUntilGmFlagAtLeast(context.sharedDownReady + group * INT_CACHELINE,
+                                       CeilDiv(common.tokenHiddenDim, 256U));
+                readyGroup = group;
+            }
+            GlobalTensor<bfloat16_t> shared;
+            shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
+            shared.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            auto input = scratch.dataResTensor[bufferConfig.bf16SlotElementCount];
+            auto fp = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            DataCopy(input, shared[uint64_t(tokenIdx) * common.tokenHiddenDim], common.tokenHiddenDim);
+            SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            PipeBarrier<PIPE_V>();
+            Cast(scratch.dataResFp32Tensor, scratch.dataResTensor, RoundMode::CAST_NONE, common.tokenHiddenDim);
+            Cast(fp, input, RoundMode::CAST_NONE, common.tokenHiddenDim);
+            PipeBarrier<PIPE_V>();
+            Add(scratch.dataResFp32Tensor, scratch.dataResFp32Tensor, fp, common.tokenHiddenDim);
+            PipeBarrier<PIPE_V>();
+            Cast(scratch.dataResTensor, scratch.dataResFp32Tensor, RoundMode::CAST_RINT, common.tokenHiddenDim);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        }
         SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();
         DataCopy(output[static_cast<uint64_t>(tokenIdx) * common.tokenHiddenDim], scratch.dataResTensor,
                  common.tokenHiddenDim);

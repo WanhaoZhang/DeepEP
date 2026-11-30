@@ -37,6 +37,8 @@ struct TokenDispatchConfig {
     uint32_t quantTokenAlignBytes;
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
+    uint32_t wireBytes;
+    uint32_t slotBytes;
     uint32_t ranksPerNode;
 };
 
@@ -96,6 +98,11 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             .quantTokenAlignBytes = quantProcessConfig.quantTokenAlignBytes,
             .quantScaleAlignBytes = quantProcessConfig.quantScaleAlignBytes,
             .quantTokenScaleAlignBytes = quantProcessConfig.quantTokenScaleAlignBytes,
+            .wireBytes = params.tilingData->bf16Dispatch
+                             ? Bf16DispatchLayout(params.tilingData->h, params.tilingData->topK).wireBytes
+                             : quantProcessConfig.quantTokenScaleAlignBytes,
+            .slotBytes = params.tilingData->bf16Dispatch ? params.tilingData->dispatchBufferConfig.copyBufferBytes
+                                                         : quantProcessConfig.quantTokenScaleAlignBytes,
             .ranksPerNode = params.tilingData->dispatchRanksPerNode};
 }
 
@@ -104,10 +111,9 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
                                                                     const TokenDispatchScratch<ActivationType>& scratch,
                                                                     int32_t bufferIdx)
 {
-    return LocalTensor<ActivationType>(
-        TPosition::VECCALC,
-        scratch.copyTmpBaseAddr + static_cast<uint32_t>(bufferIdx) * context.quantTokenScaleAlignBytes,
-        context.quantTokenScaleAlignBytes / sizeof(ActivationType));
+    return LocalTensor<ActivationType>(TPosition::VECCALC,
+                                       scratch.copyTmpBaseAddr + static_cast<uint32_t>(bufferIdx) * context.slotBytes,
+                                       context.slotBytes / sizeof(ActivationType));
 }
 
 template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
@@ -119,12 +125,11 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     LocalTensor<ActivationType> copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     int32_t tokenIndex = topkIndex / static_cast<int32_t>(params.tilingData->topK);
-    uint64_t remoteCopyOffset =
-        static_cast<uint64_t>(tokenIndex) * static_cast<uint64_t>(context.quantTokenScaleAlignBytes);
+    uint64_t remoteCopyOffset = static_cast<uint64_t>(tokenIndex) * context.wireBytes;
     if constexpr (IsBufferReuse) {
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
-    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
+    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.wireBytes);
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
     if constexpr (IsBufferReuse) {
@@ -158,11 +163,33 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
+    auto dataBuffer = tokenScaleBuffer;
+    if constexpr (TopkWeightsPrefetch) {
+        if (params.workspaceInfo.savedDispatchBf16Ptr != nullptr) {
+            const uint32_t h = params.tilingData->h;
+            const Bf16DispatchLayout layout(h, params.tilingData->topK);
+            auto raw = tokenScaleBuffer.template ReinterpretCast<bfloat16_t>();
+            GlobalTensor<bfloat16_t> saved;
+            saved.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.savedDispatchBf16Ptr));
+            DataCopyPad(saved[static_cast<uint64_t>(savedRow) * h], raw, {1U, h * 2U, 0U, 0U, 0U});
+            dataBuffer = tokenScaleBuffer[layout.wireBytes];
+            auto* data = reinterpret_cast<__ubuf__ int8_t*>(dataBuffer.GetPhyAddr());
+            auto* scale = reinterpret_cast<__ubuf__ uint16_t*>(data + layout.dataBytes);
+            auto* maxExp = reinterpret_cast<__ubuf__ uint16_t*>(data + layout.dataBytes + layout.scaleBytes);
+            SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+            Mxfp8::ComputeFp8Token<bfloat16_t, fp8_e4m3fn_t>(reinterpret_cast<__ubuf__ bfloat16_t*>(raw.GetPhyAddr()),
+                                                             maxExp, scale, maxExp + layout.scaleBytes, data, h,
+                                                             h / 32U);
+            SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+        }
+    }
     LocalTensor<QuantScaleType> scaleBuffer =
-        tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
+        dataBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
     if constexpr (TopkWeightsPrefetch) {
         WaitFlag<AscendC::HardEvent::MTE2_S>(eventId);
-        uint32_t weightOffsetInUb = context.quantTokenAlignBytes + context.quantScaleAlignBytes;
+        uint32_t weightOffsetInUb = params.workspaceInfo.savedDispatchBf16Ptr
+                                        ? params.tilingData->h * 2U
+                                        : context.quantTokenAlignBytes + context.quantScaleAlignBytes;
         LocalTensor<int32_t> weightBitsTensor = tokenScaleBuffer[weightOffsetInUb].template ReinterpretCast<int32_t>();
         int32_t topkSlot = scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].GetValue(TOPK_INDEX);
         int32_t weightBits = weightBitsTensor.GetValue(static_cast<uint32_t>(topkSlot));
@@ -172,8 +199,7 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         SetFlag<AscendC::HardEvent::S_MTE3>(eventId);
     }
     DataCopyPad(tokenRevGlobalTensor[(copyIdx + params.workspaceInfo.waveRowDelta) * scratch.revTokenElemCnt],
-                tokenScaleBuffer,
-                {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
+                dataBuffer, {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
     DataCopyPad(scaleRevGlobalTensor[(copyIdx + params.workspaceInfo.waveRowDelta) * scratch.revScaleElemCnt],
                 scaleBuffer, {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
     WaitFlag<AscendC::HardEvent::S_MTE3>(eventId);
@@ -186,16 +212,6 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
             savedRoutes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace.savedRoutesPtr));
             DataCopy(savedRoutes[static_cast<int64_t>(savedRow) * INT32_PER_256B],
                      scratch.metaInfoTensor[bufferIdx * INT32_PER_256B], INT32_PER_256B);
-        }
-        if (workspace.savedDispatchDataPtr != nullptr) {
-            GlobalTensor<ActivationType> savedData;
-            GlobalTensor<QuantScaleType> savedScale;
-            savedData.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(workspace.savedDispatchDataPtr));
-            savedScale.SetGlobalBuffer(reinterpret_cast<__gm__ QuantScaleType*>(workspace.savedDispatchScalePtr));
-            DataCopyPad(savedData[savedRow * scratch.revTokenElemCnt], tokenScaleBuffer,
-                        {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
-            DataCopyPad(savedScale[savedRow * scratch.revScaleElemCnt], scaleBuffer,
-                        {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
         }
     }
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);

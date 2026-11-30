@@ -52,17 +52,9 @@ def make_rebuilder(group, x, ids, p, local_experts):
         return recv.index_select(0, row_order)
 
     def rebuild():
-        quant, scales = torch_npu.npu_dynamic_mx_quant(
-            x.detach(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
-        )
-        h = x.shape[1]
-        wire = torch.cat((quant.view(torch.uint8), scales.reshape(-1, h // 32).view(torch.uint8)), dim=1)
-        rows = order // ids.shape[1]
-        packed = exchange(wire.index_select(0, rows))
-        data = packed[:, :h].contiguous().view(torch.float8_e4m3fn)
-        scale = packed[:, h:].contiguous().view(torch.float8_e8m0fnu)
+        tokens = exchange(x.detach().index_select(0, order // ids.shape[1]))
         weights = exchange(p.detach().reshape(-1).index_select(0, order))
-        return data, scale, weights
+        return tokens, weights
 
     return rebuild, recv_counts.sum(0).tolist()
 
@@ -129,20 +121,23 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         gmm1_save_type=config.mode,
     )
 
-    def pack(value):
-        key = (tuple(value.shape), value.dtype)
-        for name, spec in (
-            ("x", ((rows, h), torch.float8_e4m3fn)),
-            ("scale", ((rows, h // 32), torch.float8_e8m0fnu)),
-            ("p", ((rows,), p.dtype)),
-        ):
-            if key == spec:
-                saved[name] = value
-        return value
+    def measure(keep, kind="bf16"):
+        from deep_ep_experimental.megamoe._w8a8 import quantize_dispatched_x
 
-    def measure(keep):
+        def pack(value):
+            if value.ndim == 2 and value.dtype == torch.bfloat16 and value.shape[1] == h:
+                saved["x"] = value[:rows]
+            if keep and kind == "bf16" and value.ndim == 2 and value.dtype == torch.int32 and value.shape[1] == 8:
+                saved["routes"] = value
+            return value
+
+        def rebuild_directions():
+            x_rows, weight = rebuild()
+            return (*quantize_dispatched_x(x_rows, expected_counts, config.mode == "none"), weight)
+
+        buffer.dispatched_x_save_type = kind
         buffer.save_dispatched_x = keep
-        buffer.dispatch_rebuilder = None if keep else rebuild
+        buffer.dispatch_rebuilder = None if keep else (rebuild if kind == "bf16" else rebuild_directions)
         torch.npu.synchronize()
         dist.barrier(group=group)
         start = torch.npu.memory_allocated()
@@ -153,16 +148,17 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         end_forward = torch.npu.memory_allocated()
         peak_forward = torch.npu.max_memory_allocated()
         assert counts.cpu().tolist() == expected_counts
-        if keep:
-            assert set(saved) == {"x", "scale", "p"}
+        if keep and kind == "bf16":
+            assert set(saved) == {"x", "routes"}
+            saved["p"] = saved.pop("routes")[:rows, 3].contiguous().view(torch.float32).to(p.dtype)
             rebuilt = rebuild()
-            raw = {name: digest(saved[name]) == digest(value) for name, value in zip(("x", "scale", "p"), rebuilt)}
+            raw = {name: digest(saved[name]) == digest(value) for name, value in zip(("x", "p"), rebuilt)}
             saved.clear()
             del rebuilt
             assert all(raw.values()), raw
             output["wire_exact"] = raw
             print(f"rank={group.rank()} wire exact: {raw}", flush=True)
-        else:
+        elif not keep:
             assert not saved, list(saved)
             # Backward must use the callback captured by this forward.
             buffer.dispatch_rebuilder = None
@@ -191,6 +187,10 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         recreated, output["memory_rebuilt"] = measure(False)
         output["outputs_exact"] = {name: stored[name] == recreated[name] for name in stored}
         assert all(output["outputs_exact"].values()), output["outputs_exact"]
+        for keep in (True, False):
+            directional, _ = measure(keep, "mxfp8")
+            assert directional == stored, (group.rank(), keep, directional, stored)
+        buffer.dispatched_x_save_type = "bf16"
         if config.cross_stream:
             check_cross_stream(buffer, group, x, ids, p, w1, w2, dy)
             output["cross_stream_microbatches_exact"] = 2
@@ -208,7 +208,7 @@ def main():
     parser.add_argument("--cross-stream", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     group = dist.group.WORLD
     rank = group.rank()

@@ -21,15 +21,112 @@ def _quantize(value):
     return data.reshape(value.shape), scale.view(torch.float8_e8m0fnu).reshape(*value.shape[:-1], width // 64, 2)
 
 
-def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture):
+def _shared_operand(value):
+    q, s = _quantize(value.reshape(-1, value.shape[-1]))
+    return q, s.view(torch.uint8).flatten(1)
+
+
+def _shared_w1_transposed(w1):
+    gate, up = w1[0].chunk(2)
+    return _shared_operand(torch.cat((gate.T, up.T)))
+
+
+def _token_operand(x):
+    from torch.nn.functional import pad
+
+    return _shared_operand(pad(x.T.contiguous(), (0, -x.shape[0] % 64)))
+
+
+def _shared_matmul(left, right):
+    import torch_npu
+
+    a, sa = left
+    w, sw = right
+    return torch_npu.npu_quant_matmul(
+        a,
+        w.T,
+        sw.view(w.shape[0], -1, 2).transpose(0, 1),
+        pertoken_scale=sa.view(a.shape[0], -1, 2),
+        output_dtype=torch.bfloat16,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        group_sizes=[1, 1, 32],
+    )
+
+
+def shared_expert_backward(x, w1, w2, gate_up, dy, activation):
+    """Framework-side MXFP8 adjoint. The caller supplies its SwiGLU and clip gradient."""
+    gate_weight, up_weight = w1[0].chunk(2)
+    if gate_up is None:
+        qx = _shared_operand(x)
+        gate, up = (_shared_matmul(qx, _shared_operand(w)) for w in (gate_weight, up_weight))
+    else:
+        gate, up = gate_up.unbind()
+    dh = _shared_matmul(_shared_operand(dy), _shared_operand(w2[0].T))
+    with torch.enable_grad():
+        gate = gate.detach().requires_grad_()
+        up = up.detach().requires_grad_()
+        hp = activation(gate.float(), up.float()).bfloat16()
+        dg, du = torch.autograd.grad(hp, (gate, up), dh)
+    dw2 = _shared_matmul(_token_operand(dy), _token_operand(hp.detach()))
+    xt = _token_operand(x)
+    dw1 = torch.cat([_shared_matmul(_token_operand(dz), xt) for dz in (dg, du)])
+    dxg = _shared_matmul(_shared_operand(dg), _shared_operand(gate_weight.T))
+    dxu = _shared_matmul(_shared_operand(du), _shared_operand(up_weight.T))
+    return dxg + dxu, dw1.unsqueeze(0), dw2.unsqueeze(0)
+
+
+def enqueue_shared_backward(stream, activation, x, w1, w2, gate_up, dy):
+    caller = torch.npu.current_stream(x.device)
+    stream.wait_stream(caller)
+    with torch.npu.stream(stream):
+        for value in (x, w1, w2, gate_up, dy):
+            if value is not None:
+                value.record_stream(stream)
+        grads = shared_expert_backward(x, w1, w2, gate_up, dy, activation)
+        done = stream.record_event()
+
+    def finish():
+        caller.wait_event(done)
+        for grad in grads:
+            grad.record_stream(caller)
+        return grads
+
+    return finish
+
+
+def enqueue_shared_forward(stream, activation, x, w1, w2, save):
+    """Run external shared projections, optionally handing Gate/Up to native backward."""
+    caller = torch.npu.current_stream(x.device)
+    stream.wait_stream(caller)
+    with torch.npu.stream(stream):
+        for value in (x, w1, w2):
+            value.record_stream(stream)
+        qx = _shared_operand(x)
+        gate, up = (_shared_matmul(qx, _shared_operand(w)) for w in w1[0].chunk(2))
+        hp = activation(gate.float(), up.float()).bfloat16()
+        y = _shared_matmul(_shared_operand(hp), _shared_operand(w2[0]))
+        z = torch.stack((gate, up)) if save else None
+        done = stream.record_event()
+
+    def finish():
+        caller.wait_event(done)
+        y.record_stream(caller)
+        if z is not None:
+            z.record_stream(caller)
+        return y, z
+
+    return finish
+
+
+def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared):
     allocations = _extension()._StreamAllocations()
     q1, q2 = _quantize(w1), _quantize(w2)
-    p_fp32 = p.float()
-    allocations.remember((*q1, *q2) if p.dtype == torch.float32 else (*q1, *q2, p_fp32))
+    allocations.remember((*q1, *q2))
     state = owner._plan.training_forward(
         x,
         ids,
-        p_fp32,
+        p,
         q1[0],
         q2[0],
         q1[1],
@@ -41,6 +138,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         capture,
         p.dtype == torch.float32,
         allocations,
+        shared,
     )
     return state, q1, allocations
 
@@ -60,16 +158,41 @@ def _saved_gate_up_planes(raw, rows, ffn, limit):
     )
 
 
-def _validate_rebuilt_dispatch(result, owner, rows, p_dtype):
-    h = owner.hidden
-    if not isinstance(result, (tuple, list)) or len(result) != 3:
-        raise ValueError("W8A8 dispatch_rebuilder must return (x, scale, topk_weight)")
-    for name, value, shape, dtype in zip(
-        ("x", "scale", "topk_weight"),
-        result,
-        ((rows, h), (rows, h // 32), (rows,)),
-        (torch.float8_e4m3fn, torch.float8_e8m0fnu, p_dtype),
-    ):
+def quantize_dispatched_x(x, expert_counts, recompute):
+    """Pack expert-local X for wgrad. Each expert starts a new 32-row scale group."""
+    import torch.nn.functional as F
+
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise ValueError("Expected contiguous canonical BF16 X [rows, hidden]")
+    if sum(expert_counts) != x.shape[0] or any(n < 0 for n in expert_counts):
+        raise ValueError("Expert counts must partition the dispatched rows")
+    width = x.shape[1]
+    data, scales = [], []
+    for part in x.split(expert_counts):
+        if part.shape[0]:
+            padded = F.pad(part.T.contiguous(), (0, -part.shape[0] % 64))
+            q, scale = _quantize(padded)
+            data.append(q.reshape(-1).view(torch.uint8))
+            scales.append(scale.reshape(-1).view(torch.uint8))
+    token = (torch.cat(data) if data else x.new_empty(0, dtype=torch.uint8)).view(torch.float8_e4m3fn)
+    token_scale = (torch.cat(scales) if scales else x.new_empty(0, dtype=torch.uint8)).view(torch.float8_e8m0fnu)
+    h, hs = None, None
+    if recompute:
+        if x.numel():
+            h, hs = _quantize(x)
+            hs = hs.reshape(-1, width // 32)
+        else:
+            h = x.new_empty((0, width), dtype=torch.float8_e4m3fn)
+            hs = x.new_empty((0, width // 32), dtype=torch.float8_e8m0fnu)
+    return h, hs, token, token_scale
+
+
+def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recompute):
+    # (raw, p), (feature, feature_scale, token, token_scale, p), or legacy H-only triple.
+    if not isinstance(result, (tuple, list)) or len(result) not in (2, 3, 5):
+        raise ValueError("Expected canonical (BF16 X, p) or two MXFP8 directions and p")
+
+    def check(value, name, shape, dtype):
         if (
             not isinstance(value, torch.Tensor)
             or tuple(value.shape) != shape
@@ -78,52 +201,92 @@ def _validate_rebuilt_dispatch(result, owner, rows, p_dtype):
             or not value.is_contiguous()
         ):
             raise ValueError(f"Rebuilt W8A8 {name} must be contiguous {dtype} {shape} on the buffer's NPU")
-    return result
+
+    hidden = owner.hidden
+    p = result[-1]
+    check(p, "topk_weight", (rows,), p_dtype)
+    if len(result) == 2:
+        check(result[0], "BF16 X", (rows, hidden), torch.bfloat16)
+        return result[0], None, (), p
+    x, scale = result[:2]
+    if len(result) == 3 or recompute or x is not None or scale is not None:
+        check(x, "H-axis X", (rows, hidden), torch.float8_e4m3fn)
+        check(scale, "H-axis scale", (rows, hidden // 32), torch.float8_e8m0fnu)
+    if len(result) == 3:
+        return x, scale, (), p
+    token, ts = result[2:4]
+    check(token, "token-axis X", (padded_rows * hidden,), torch.float8_e4m3fn)
+    check(ts, "token-axis scale", (padded_rows * hidden // 32,), torch.float8_e8m0fnu)
+    return x if x is not None else token, scale, (token, ts), p
 
 
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out):
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2):
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
-        if not owner.save_dispatched_x and not callable(ctx.rebuild_dispatch):
-            raise ValueError("Set sym_buffer.dispatch_rebuilder for this microbatch when save_dispatched_x=False")
+        replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
         ctx.capture = capture
         if capture is not None:
             capture.claim()
         recompute = owner.gmm1_save_type == "none"
+        external_forward = getattr(owner, "shared_forward", None)
+        finish_forward = None
+        if sw1 is not None and external_forward is not None:
+            finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
+        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner)
+        ctx.shared_backward = getattr(owner, "shared_backward", None)
+        ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
+        shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
-            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None
+            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared
         )
+        if finish_forward is not None:
+            sy, shared_z = finish_forward()
+            out.copy_((out.float() + sy.float()).to(out.dtype))
         if capture is not None:
             capture.forward = state.timer
         offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
-        rows = int(offsets[-1].item())
-        # Dispatch rows are already grouped by local expert and source rank.
-        maps = state.routes[:rows, :3].contiguous()
-        packed_p = None
+        save_quantized = owner.save_dispatched_x and owner.dispatched_x_save_type == "mxfp8"
+        # Autograd keeps the device's full route records. Only explicit expert-axis
+        # packing needs the per-expert Python split sizes during forward.
+        ctx.source_replay = replay_x
+        routes = state.routes
+        buffers = [routes, offsets]
+        dispatch = x if replay_x else None
+        scales = token = ts = None
+        if save_quantized:
+            counts = state.counts.tolist()
+            dispatch, scales, token, ts = quantize_dispatched_x(state.dispatch[: sum(counts)], counts, recompute)
+            ctx.expert_counts = counts
+        else:
+            if owner.save_dispatched_x:
+                dispatch = state.dispatch
+            ctx.expert_counts = state.counts.to("cpu", non_blocking=True)
+            ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
-            packed_p = state.routes[:rows, 3].contiguous().view(torch.float32).to(p.dtype)
-        saved = () if recompute else _saved_gate_up_planes(state.gate_up, rows, owner.intermediate_hidden, limit)
-        # Only remember storage allocated by this forward. Unpack hooks and framework re-dispatch may replace it.
-        buffers = [maps, offsets]
-        if owner.save_dispatched_x:
-            buffers.extend((state.dispatch, state.scales, packed_p))
+            buffers.extend(t for t in (dispatch, scales, token, ts) if t is not None)
+        if shared_z is not None:
+            buffers.append(shared_z)
         if not recompute:
             buffers.append(state.gate_up)
         allocations.remember(buffers)
         ctx.allocations = allocations
-        ctx.owner, ctx.limit, ctx.recompute = owner, limit, recompute
-        ctx.rows, ctx.p_dtype = rows, p.dtype
+        ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
         ctx.save_for_backward(
             w1,
             w2,
-            state.dispatch[:rows] if owner.save_dispatched_x else None,
-            state.scales[:rows] if owner.save_dispatched_x else None,
-            maps,
+            dispatch,
+            scales,
+            token,
+            ts,
+            routes,
             offsets,
-            packed_p,
-            *(w1_forward if recompute else saved),
+            x if sw1 is not None and not replay_x else None,
+            sw1,
+            sw2,
+            shared_z,
+            *(w1_forward if recompute else (state.gate_up,)),
         )
         ctx.mark_non_differentiable(state.counts)
         ctx.mark_dirty(out)
@@ -132,14 +295,36 @@ class W8A8Function(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, _counts=None):
-        w1, w2, dispatch, scales, maps, offsets, p, *saved = ctx.saved_tensors
+        w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
         owner = ctx.owner
+        source = dispatch if shared_x is None else shared_x
+        finish_shared = None
+        if sw1 is not None and ctx.shared_backward is not None:
+            finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
         capture = ctx.capture
         runtime = owner._runtime
         with owner._lock:
             runtime.ensure_alive()
+            counts = ctx.expert_counts
+            if isinstance(counts, torch.Tensor):
+                ctx.counts_ready.synchronize()
+                counts = counts.tolist()
+            rows = sum(counts)
+            maps = routes[:rows]
+            if not ctx.recompute:
+                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
+            token_pair = () if token is None else (token, ts)
             if ctx.rebuild_dispatch is not None:
-                dispatch, scales, p = _validate_rebuilt_dispatch(ctx.rebuild_dispatch(), owner, ctx.rows, ctx.p_dtype)
+                padded_rows = sum((n + 63) // 64 * 64 for n in counts)
+                dispatch, scales, token_pair, p = _validate_rebuilt_dispatch(
+                    ctx.rebuild_dispatch(), owner, rows, padded_rows, ctx.p_dtype, ctx.recompute
+                )
+            else:
+                p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
+                if dispatch is None:
+                    dispatch = token
+                elif not ctx.source_replay:
+                    dispatch = dispatch[:rows]
             caller = runtime.use_caller_stream()
             plan = owner._prepare_w8a8_backward(dy)
             # Hooks can restore the BF16 source weights on a different stream.
@@ -150,8 +335,28 @@ class W8A8Function(torch.autograd.Function):
                 dy.record_stream(caller)
             weights = (*_quantize(w1.transpose(-1, -2)), *_quantize(w2.transpose(-1, -2)))
             ctx.allocations.remember(weights if contiguous_dy is dy else (*weights, contiguous_dy))
+            shared = ()
+            recompute_shared = sw1 is not None and shared_z is None
+            dsw1 = dsw2 = None
+            if sw1 is not None and ctx.shared_backward is None:
+                if recompute_shared:
+                    shared_z = source.new_empty((2, source.shape[0], sw2.shape[-1]))
+                dsw1, dsw2 = torch.empty_like(sw1), torch.empty_like(sw2)
+                shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
+                if ctx.shared_mx:
+                    forward_operands = (*_shared_operand(source), *_shared_operand(sw1)) if recompute_shared else ()
+                    shared += (
+                        *forward_operands,
+                        *_shared_operand(contiguous_dy),
+                        *_shared_w1_transposed(sw1),
+                        *_shared_operand(sw2[0].T),
+                        *_token_operand(source),
+                        *_token_operand(contiguous_dy),
+                    )
             if capture is not None:
                 capture.begin_backward()
+            if finish_shared is not None:
+                shared_dx, dsw1, dsw2 = finish_shared()
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,
@@ -164,10 +369,16 @@ class W8A8Function(torch.autograd.Function):
                 ctx.limit,
                 capture is not None,
                 ctx.allocations,
+                shared,
+                recompute_shared,
+                ctx.source_replay,
+                token_pair,
             )
             if capture is not None:
                 capture.backward = timer
-        return None, None, dx, None, dp, dw1, dw2, None
+        if finish_shared is not None:
+            dx = (dx.float() + shared_dx.float()).to(dx.dtype)
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2
 
 
 def validate_inputs(buffer, bs, x, ids, p):
@@ -189,7 +400,29 @@ def validate_inputs(buffer, bs, x, ids, p):
     return match
 
 
-def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp):
+def _shared_forward_inputs(x, w1, w2, owner):
+    if w1 is None:
+        return ()
+    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
+    if owner.shared_precision == "mxfp8":
+        state += (*_shared_operand(w1), *_shared_operand(w2))
+    return state
+
+
+def validate_shared(buffer, sw1, sw2, match):
+    if buffer.num_shared_experts == 0:
+        if sw1 is not None or sw2 is not None:
+            raise ValueError("Configure num_shared_experts=1 to supply shared weights")
+        return ()
+    if not isinstance(sw2, torch.Tensor) or sw2.ndim != 3 or sw2.shape[-1] == 0 or sw2.shape[-1] % 64:
+        raise ValueError("shared_l2_weights must be BF16 [1,H,F_shared] with F_shared divisible by 64")
+    f = sw2.shape[-1]
+    match(sw1, (1, 2 * f, buffer.hidden), (torch.bfloat16,), "shared_l1_weights")
+    match(sw2, (1, buffer.hidden, f), (torch.bfloat16,), "shared_l2_weights")
+    return sw1, sw2
+
+
+def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None):
     limit = 0.0 if activation_clamp is None else float(activation_clamp)
     if not math.isfinite(limit) or not 0 <= limit <= torch.finfo(torch.float32).max:
         raise ValueError("activation_clamp must be a finite, nonnegative FP32 value")
@@ -200,7 +433,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp):
     match(y, (bs, h), (torch.bfloat16,), "y")
     match(w1, (e, 2 * f, h), (torch.bfloat16,), "l1_weights")
     match(w2, (e, h, f), (torch.bfloat16,), "l2_weights")
-    inputs = (x, ids, p, w1, w2)
+    shared = validate_shared(buffer, sw1, sw2, match)
+    inputs = (x, ids, p, w1, w2, *shared)
     input_storage = {t.untyped_storage().data_ptr() for t in inputs}
     y_storage = y.untyped_storage().data_ptr()
     if y.requires_grad or y_storage in input_storage:
@@ -209,7 +443,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp):
         match(stats, (e,), (torch.int32,), "cumulative_local_expert_recv_stats")
         if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
             raise ValueError("Cumulative stats must not alias inputs or output")
-    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2))
+    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     with buffer._lock:
         runtime.ensure_alive()
         caller = runtime.use_caller_stream()
@@ -217,12 +451,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp):
         # Native forward records the tensors it reads; these originals are converted in Python.
         w1.record_stream(caller)
         w2.record_stream(caller)
-        if p.dtype != torch.float32:
-            p.record_stream(caller)
         if gradients:
-            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y)
+            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y, sw1, sw2)
         else:
-            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False)[0].counts
+            provider = getattr(buffer, "shared_forward", None)
+            finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
+            shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer)
+            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs)[0].counts
+            if finish is not None:
+                sy, _ = finish()
+                y.copy_((y.float() + sy.float()).to(y.dtype))
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)

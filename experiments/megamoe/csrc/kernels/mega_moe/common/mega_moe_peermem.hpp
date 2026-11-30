@@ -177,6 +177,21 @@ HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, i
     return static_cast<int64_t>(tokenScaleBytes);
 }
 
+// BF16 Dispatch sends one source row and its FP32 slot weights. Each receive slot
+// also holds the H-axis MXFP8 row and exponent scratch for expert-side quantization.
+struct Bf16DispatchLayout {
+    uint32_t weightOffset, wireBytes, dataBytes, scaleBytes, scratchBytes, slotBytes;
+    HOST_DEVICE Bf16DispatchLayout(uint32_t h, uint32_t topK)
+    {
+        weightOffset = h * sizeof(uint16_t);
+        wireBytes = weightOffset + Ops::Base::CeilAlign(topK * 4U, 32U);
+        dataBytes = Ops::Base::CeilAlign(h, 256U);
+        scaleBytes = Ops::Base::CeilAlign(h / 32U, 32U);
+        scratchBytes = scaleBytes * sizeof(uint16_t);
+        slotBytes = wireBytes + dataBytes + scaleBytes + 2 * scratchBytes;
+    }
+};
+
 // combine 接收区单 token 记录字节数：须与 kernel InitCombineBuffers 的 combine record 布局一致。
 HOST_DEVICE int64_t CalcCombineTokenBytes(int64_t h, int64_t yDtypeSize, bool isQuantCombine)
 {
@@ -202,6 +217,7 @@ struct PeermemSizeParams {
     bool isQuantCombine;
     int64_t topoType;
     bool reserveDecodeRail = false;
+    bool bf16Dispatch = false;
 };
 
 /*
@@ -229,6 +245,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
 
     int64_t tokenScaleBytes =
         CalcQuantTokenScaleBytes(params.h, params.elemsPerByte, params.topK, params.topkWeightsPrefetch);
+    if (params.bf16Dispatch) tokenScaleBytes = Bf16DispatchLayout(params.h, params.topK).wireBytes;
     int64_t quantTokenScaleSize = Ops::Base::CeilAlign(params.numMaxTokensPerRank * tokenScaleBytes, ALIGN_512);
     int64_t combineTokenBytes = CalcCombineTokenBytes(params.h, params.yDtypeSize, params.isQuantCombine);
     int64_t combineSendSize =
@@ -278,6 +295,7 @@ struct PeermemInfo {
         int64_t tokenScaleBytes =
             CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte,
                                      static_cast<int64_t>(tilingData->topK), tilingData->topkWeightsPrefetch == 1);
+        if (tilingData->bf16Dispatch) tokenScaleBytes = Bf16DispatchLayout(tilingData->h, tilingData->topK).wireBytes;
         if (tilingData->topoType == TOPO_TYPE_MTE) {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,

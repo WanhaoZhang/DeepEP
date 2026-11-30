@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "shared_bf16.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +24,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
-    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out)
+    c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
+    const std::vector<torch::Tensor>& shared_mx)
 {
     TORCH_CHECK(!tiling_.topkWeightsPrefetch, "Use training_forward on the W8A8 training plan");
     CheckTensor(x, 2, "x");
@@ -92,12 +94,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "Input/device/weights differ from the prepared plan");
 
     const bool has_shared = shared_weight1.has_value();
-    TORCH_CHECK(shared_weight2.has_value() == has_shared && shared_weight_scales1.has_value() == has_shared &&
-                    shared_weight_scales2.has_value() == has_shared,
+    TORCH_CHECK(shared_mx.empty() || (has_shared && !is_a8w4 && (shared_mx.size() == 4 || shared_mx.size() == 6)),
+                "Expected MXFP8 shared weights and optional quantized shared X");
+    const bool shared_w4 = has_shared && is_a8w4;
+    TORCH_CHECK(shared_weight2.has_value() == has_shared && shared_weight_scales1.has_value() == shared_w4 &&
+                    shared_weight_scales2.has_value() == shared_w4,
                 "all four shared weight and scale tensors must be supplied together");
     int64_t shared_experts = 0;
-    if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+    if (shared_w4) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -133,11 +137,21 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
+    std::vector<torch::Tensor> shared;
+    if (has_shared && !is_a8w4) {
+        TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "W8A8 shared projection requires original BF16 X");
+        CheckTensor(*shared_weight2, 3, "shared_l2_weights");
+        shared = {x, *shared_weight1, *shared_weight2, torch::empty({2, bs, shared_weight2->size(2)}, x.options())};
+        shared.insert(shared.end(), shared_mx.begin(), shared_mx.end());
+    }
+    SharedBF16Launch local(shared, x, 0, StreamAllocations{}, false, false, platform_.block_dim);
+    auto launch_tiling = tiling_;
+    if (local.args.mxW2.data) ConfigureSharedMXRouting(launch_tiling, platform_.ub);
     mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                        opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2), ptr(weight_scales1),
                        ptr(weight_scales2), opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1),
                        opt(shared_weight_scales2), ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer),
-                       reinterpret_cast<const uint8_t*>(&tiling_), ffts_);
+                       reinterpret_cast<const uint8_t*>(&launch_tiling), ffts_, &local.args);
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
@@ -147,7 +161,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (timer.has_value()) {
         c10_npu::NPUCachingAllocator::recordStream(timer->storage().data_ptr(), stream);
     }
-    if (has_shared) {
+    if (shared_w4) {
         for (const auto* tensor :
              {&*shared_weight1, &*shared_weight2, &*shared_weight_scales1, &*shared_weight_scales2}) {
             c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
@@ -160,7 +174,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 }
 
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute)
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
@@ -175,15 +189,22 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     // Each GMM1 tile produces up to two 128-row activation records. Wave and
     // expert boundaries can assign one additional tile to the same core.
     const int64_t activationTiles = CeilDiv(rowTiles * CeilDiv(ffn, tile), int64_t{groups}) + rowTiles;
-    const int64_t bound = backward ? std::max(coreTiles, dw1Tiles) : 2 * activationTiles;
+    // A shared activation fragment records four 1024-element stripes per AIV0.
+    const int64_t sharedTiles = CeilDiv(sharedElements, int64_t{4096} * groups);
+    // A second peer span and an X replay can each add a record per expert.
+    const int64_t dispatchTiles = recompute ? 0 : rowTiles + 2 * experts;
+    // Each borrowed dW2 tile may split one dHp wait into two intervals.
+    const int64_t dw2Tiles = recompute ? 0 : experts * CeilDiv(CeilDiv(ffn, tile) * CeilDiv(h, tile), int64_t{groups});
+    const int64_t bound =
+        backward ? std::max({coreTiles + dw2Tiles, dw1Tiles, dispatchTiles}) : 2 * activationTiles + sharedTiles;
     const int64_t capacity = AlignUp(std::max(bound + 16, int64_t{64}), int64_t{64});
     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity)};
-    const int64_t elements = layout.Elements(!backward);
+    const int64_t elements = layout.Elements(!backward || !recompute);
     TORCH_CHECK(elements * 8 <= 256LL * 1024 * 1024, "W8A8 Timer exceeds 256 MiB per phase");
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
-                                      backward ? kVersion : kForwardWaveVersion,
+                                      backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
                                       groups * 3,
                                       capacity,
                                       backward,
@@ -205,7 +226,8 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
-                                        bool fp32_topk, const StreamAllocations& inputs)
+                                        bool fp32_topk, const StreamAllocations& inputs,
+                                        const std::vector<torch::Tensor>& shared)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -222,7 +244,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     check(x, {m, h}, torch::kBFloat16, "x");
     check(out, {m, h}, torch::kBFloat16, "out");
     check(ids, {m, k}, torch::kInt32, "topk_idx");
-    check(p, {m, k}, torch::kFloat32, "topk_weights");
+    check(p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
     check(w1, {e, n, h}, fp8, "l1_weights");
     check(w2, {e, h, n / 2}, fp8, "l2_weights");
     check(s1, {e, n, CeilDiv(h, int64_t{64}), 2}, e8m0, "l1_scales");
@@ -234,15 +256,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     auto options = x.options();
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
-        save_dispatched_x ? torch::empty({capacity, h}, options.dtype(fp8)) : torch::Tensor{},
-        save_dispatched_x ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
+        save_dispatched_x ? torch::empty({capacity, h}, options.dtype(torch::kBFloat16)) : torch::Tensor{},
+        torch::Tensor{},
         torch::empty({capacity, static_cast<int64_t>(MegaMoeImpl::META_INFO_SIZE)}, options.dtype(torch::kInt32)),
         save_gate_up ? torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
                                     options.dtype(torch::kUInt8))
                      : torch::Tensor{},
-        capture_timer ? AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up)
-                      : torch::Tensor{}};
+        torch::Tensor{}};
     auto tiling = tiling_;
+    tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
     const auto stream = c10_npu::getCurrentNPUStream();
@@ -258,10 +280,22 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     }
-    mega_moe_w8a8_training_forward_do(
-        platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
-        ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
-        ptr(saved.routes), ptr(saved.gate_up), reinterpret_cast<const uint8_t*>(&tiling), ffts_, ptr(saved.timer));
+    SharedBF16Launch local(shared, x, limit, inputs, false, false, platform_.block_dim);
+    if (save_dispatched_x) {
+        TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
+        ConfigureSavedBf16Dispatch(tiling, platform_.ub);
+    }
+    if (local.args.mxW2.data) ConfigureSharedMXRouting(tiling, platform_.ub);
+    if (capture_timer) {
+        const int64_t sharedElements = local.args.mxW2.data ? m * local.args.f : 0;
+        saved.timer =
+            AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
+    }
+    mega_moe_w8a8_training_forward_do(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
+                                      ptr(ids), ptr(p), ptr(w1), ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts),
+                                      ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales), ptr(saved.routes),
+                                      ptr(saved.gate_up), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
+                                      ptr(saved.timer), &local.args);
     return saved;
 }
 

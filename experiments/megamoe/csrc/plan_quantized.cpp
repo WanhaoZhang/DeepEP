@@ -37,7 +37,7 @@ MegaMoeDispatchBufferConfig DispatchConfig(const MegaMoeTilingData& t, uint32_t 
     // token.  The old mask route used numMaxTokens * topK here.
     const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank);
     const uint64_t aligned = AlignUp(total, uint64_t{256});
-    c.copyBufferBytes = DispatchCopyBytes(t);
+    c.copyBufferBytes = t.bf16Dispatch ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).slotBytes : DispatchCopyBytes(t);
     const uint32_t fixed =
         AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U);
     c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_RECV_ROUTE_ITEMS_PER_BATCH));
@@ -140,7 +140,7 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     return count + uint64_t(t.scratchWaveSlots) * MegaMoeImpl::INT_CACHELINE;
 }
 
-void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
+void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub, bool sharedMX = false)
 {
     const uint32_t reset_per_core =
         static_cast<uint32_t>(CeilDiv(HostFlagElements(t), static_cast<uint64_t>(t.blockAivNum)));
@@ -150,7 +150,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto sharedPolicy = MegaMoeImpl::SelectSharedExpertPolicy(
         t.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.bs);
-    const uint32_t route_cores = sharedPolicy.routeAiv1Only ? t.aicNum : t.blockAivNum;
+    const uint32_t route_cores = sharedPolicy.routeAiv1Only || sharedMX ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = MegaMoeImpl::CalcSendMaskExpertCapacity(&t, route_cores);
     const uint32_t accumulator = AlignUp(max_experts * 4U, 32U);
     const uint32_t fixed = reset_bytes + 2048U + 2U * quant_out + 2U * quant_in + accumulator;
@@ -229,7 +229,8 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.clampLimit = std::numeric_limits<float>::max();
     t.groupedMatmulMode = is_a8w4 ? MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = MegaMoeImpl::TOPO_TYPE_MTE;
-    t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
+    // W8A8 carries its shared projections in SharedBF16Args; W4A8 uses the tiling field.
+    t.sharedExpertNum = is_a8w4 ? static_cast<uint32_t>(shared_experts) : 0U;
     t.combineSyncSlotCountPerExpert = 0;
     t.topkWeightsPrefetch = 0;
     t.maxTilesPerExpert = 0;
@@ -262,6 +263,16 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
 
 }  // namespace
 
+void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub)
+{
+    tiling.bf16Dispatch = 1;
+    tiling.dispatchBufferConfig = DispatchConfig(tiling, ub);
+}
+void ConfigureSharedMXRouting(MegaMoeTilingData& tiling, uint32_t ub)
+{
+    SetSendMaskConfigs(tiling, ub, true);
+}
+
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts)
 {
     // Each source token can select each local expert at most once.
@@ -289,13 +300,15 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                "Plan shared experts require W4A8, with count in [0,8]");
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= (is_a8w4 ? 8 : 1),
+                "Invalid shared expert count for the selected MMA type");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    TORCH_CHECK(!w8a8_training || (!is_a8w4 && shared_experts == 0), "Training requires routed W8A8");
+    TORCH_CHECK(!w8a8_training || !is_a8w4, "Training requires W8A8");
     TORCH_CHECK(max_recv_tokens == 0 || (w8a8_training && max_recv_tokens > 0 && max_recv_tokens <= INT32_MAX),
                 "Invalid W8A8 max_recv_tokens");
+    fits_bf16_dispatch_ =
+        w8a8_training && symmetric_bytes >= buffer_size(world, experts, max_tokens, topk, example.size(1), true, true);
     const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), w8a8_training);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
@@ -309,10 +322,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         }
         tiling_.topkWeightsPrefetch = 1;
         const uint32_t wave_rows = tiling_.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
-        tiling_.scratchWaveSlots =
-            MegaMoeImpl::WaveScratchRows(tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize
-                ? MegaMoeImpl::kWaveScratchSlots
-                : 0U;
+        tiling_.scratchWaveSlots = shared_experts == 0 && MegaMoeImpl::WaveScratchRows(
+                                                              tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize
+                                       ? MegaMoeImpl::kWaveScratchSlots
+                                       : 0U;
         tiling_.maxTilesPerExpert = CeilDiv(tiling_.maxOutputSize, MegaMoeImpl::L1_TILE_M_256) *
                                     CeilDiv(static_cast<uint32_t>(intermediate), 256U);
         tiling_.dispatchBufferConfig = DispatchConfig(tiling_, platform_.ub);
@@ -341,7 +354,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
 }
 
-int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, bool w8a8_training)
+int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, bool w8a8_training,
+                    bool bf16_dispatch)
 {
     TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
                     topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
@@ -350,7 +364,8 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     // The buffer outlives BS/weight-mode changes. Reserve the decode rail/count
     // layout as well; prefill continues to bind its original device offsets.
     const MegaMoeImpl::PeermemSizeParams params{
-        tokens, topk, hidden, experts, world, 2, 1, w8a8_training, false, MegaMoeImpl::TOPO_TYPE_MTE, true};
+        tokens, topk,         hidden, experts, world, 2, 1, w8a8_training, false, MegaMoeImpl::TOPO_TYPE_MTE,
+        true,   bf16_dispatch};
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
 }

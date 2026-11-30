@@ -27,14 +27,40 @@ def arguments():
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--dispatched-x-save-type", choices=("bf16", "mxfp8"), default="bf16")
+    parser.add_argument("--shared-expert", choices=("off", "fused", "separate"), default="off")
+    parser.add_argument("--shared-precision", choices=("mxfp8", "bf16"), default="mxfp8")
+    parser.add_argument("--shared-backward", choices=("fused", "framework"), default="framework")
+    parser.add_argument(
+        "--shared-activation",
+        choices=("swiglu", "fsdpturbo-clipped"),
+        default="swiglu",
+        help="Shared small-op reference for the model's use_fused_clipped_swiglu setting",
+    )
+    parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--framework-rebuild", action="store_true", help="Rebuild canonical BF16 X and p with the framework callback"
+    )
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
     parser.add_argument("--max-recv-tokens", type=int)
     parser.add_argument("--topk-weight-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
+    parser.add_argument(
+        "--microbatches",
+        type=int,
+        default=0,
+        help="Grouped performance run with prepared weights: N forwards, then N backwards in reverse",
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.timer and not args.microbatches:
+        args.microbatches = 3
+    if args.microbatches < 0:
+        parser.error("--microbatches must be nonnegative")
+    if args.framework_rebuild and args.save_dispatched_x:
+        parser.error("--framework-rebuild requires --no-save-dispatched-x")
     if args.topk_weight_values is None:
         args.topk_weight_values = "bf16-rounded" if args.topk_weight_dtype == "bf16" else "full"
     if args.topk_weight_dtype == "bf16" and args.topk_weight_values != "bf16-rounded":
@@ -44,7 +70,7 @@ def arguments():
     return args
 
 
-def kernel_samples(step, warmup, loops, path):
+def kernel_samples(step, warmup, loops, path, microbatches=1):
     import torch
     import torch.distributed as dist
     from torch_npu import profiler
@@ -66,10 +92,15 @@ def kernel_samples(step, warmup, loops, path):
             and name in ev.get("name", "")
             and ev.get("args", {}).get("Task Type", "").startswith("KERNEL")
         ]
-        if len(launches) != warmup + loops:
-            raise ValueError(f"{path}: expected {warmup + loops} {name} launches, found {len(launches)}")
+        if len(launches) != (warmup + loops) * microbatches:
+            raise ValueError(f"{path}: unexpected number of {name} launches: {len(launches)}")
         ordered = sorted(launches, key=lambda ev: float(ev["ts"]))
-        samples[scope] = [float(ev["dur"]) / 1000 for ev in ordered[warmup:]]
+        durations = [float(ev["dur"]) / 1000 for ev in ordered[warmup * microbatches :]]
+        if scope == "backward" and microbatches > 1:
+            durations = [
+                t for i in range(0, len(durations), microbatches) for t in reversed(durations[i : i + microbatches])
+            ]
+        samples[scope] = durations
     samples["complete"] = [a + b for a, b in zip(samples["forward"], samples["backward"], strict=True)]
     return samples
 
@@ -87,7 +118,8 @@ def main():
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
-    from experiments.megamoe.tests.w8a8.training_reference import run_reference
+    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
+    from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, grouped_samples
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -97,15 +129,25 @@ def main():
     args.output.mkdir(exist_ok=True, parents=True)
     args.inference = False
     precision = args.skip != "precision"
+    branch = BranchTimers()
     op = None
     try:
         inputs = make_inputs(args, rank, world, global_tokens=precision)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
         w1, w2 = (inputs[name].npu() for name in ("w1", "w2"))
-        leaves = (x, p, w1, w2)
+        shared_weights = ()
+        if args.shared_expert != "off":
+            g = torch.Generator().manual_seed(args.seed + 758)
+            shared_weights = tuple(
+                (torch.randn(shape, generator=g) / (shape[-1] ** 0.5)).bfloat16().npu()
+                for shape in ((1, 2 * args.ffn, args.hidden), (1, args.hidden, args.ffn))
+            )
+        leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
+        external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
+        operator_shared = args.shared_expert == "fused" or external_forward
         op = SymmBuffer(
             group,
             world * args.expert_per_rank,
@@ -116,62 +158,215 @@ def main():
             mma_type="fp8xfp8",
             ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", 0)),
             need_grad=True,
+            num_shared_experts=int(operator_shared),
+            shared_precision=args.shared_precision,
+            save_shared_gate_up=args.save_shared_gate_up,
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
+            dispatched_x_save_type=args.dispatched_x_save_type,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
-        if not args.save_dispatched_x:
-            op.dispatch_rebuilder, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank)
+        if args.framework_rebuild:
+            replay_stream = torch.npu.Stream()
+            rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank)
+
+        def activate(gate, up):
+            import torch_npu
+
+            if args.shared_activation == "fsdpturbo-clipped" and args.swiglu_limit > 0:
+                from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
+
+                return clipped_swiglu(torch.cat((gate, up), dim=-1), args.swiglu_limit)
+            if args.swiglu_limit > 0:
+                gate = gate.clamp(max=args.swiglu_limit)
+                up = up.clamp(-args.swiglu_limit, args.swiglu_limit)
+            return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
+
+        shared_stream = torch.npu.Stream() if shared_weights else None
+        if external_forward:
+            from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_forward
+
+            if args.shared_precision != "mxfp8":
+                raise ValueError("Independent shared forward uses MXFP8")
+
+            def framework_forward(xx, a, b, save):
+                with branch.on_stream("framework_shared_forward", shared_stream):
+                    return enqueue_shared_forward(shared_stream, activate, xx, a, b, save)
+
+            op.shared_forward = framework_forward
+        if args.shared_expert == "fused" and args.shared_backward == "framework":
+            from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_backward
+
+            if args.shared_precision != "mxfp8":
+                raise ValueError("Use --shared-backward fused for the BF16 shared baseline")
+
+            def framework_backward(xx, a, b, z, grad, limit):
+                with branch.on_stream("framework_shared_backward", shared_stream):
+                    return enqueue_shared_backward(shared_stream, activate, xx, a, b, z, grad)
+
+            op.shared_backward = framework_backward
         op.prepare(args.seq)
+
+        def local_mlp(local_x, local_w1, local_w2):
+            import torch.nn.functional as F
+
+            gate_weight, up_weight = local_w1[0].chunk(2)
+            project = SharedMXLinear.apply if args.shared_precision == "mxfp8" else F.linear
+            activation = activate(project(local_x, gate_weight).float(), project(local_x, up_weight).float())
+            return project(activation.bfloat16(), local_w2[0])
+
+        class SharedBackwardOrder(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, routed, caller, shared_stream):
+                ctx.caller, ctx.shared_stream = caller, shared_stream
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, grad):
+                ctx.caller.wait_stream(ctx.shared_stream)
+                return grad, None, None, None
 
         def forward(with_counts=False):
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
+            if args.framework_rebuild:
+                rebuilt = completion = None
+
+                def prefetch(grad=None):
+                    nonlocal rebuilt, completion
+                    if rebuilt is None:
+                        replay_stream.wait_stream(torch.npu.current_stream())
+                        with torch.npu.stream(replay_stream), branch.on_stream("redispatch", replay_stream):
+                            rebuilt = rebuild()
+                            completion = replay_stream.record_event()
+                    return grad
+
+                def consume():
+                    prefetch()
+                    caller = torch.npu.current_stream()
+                    caller.wait_event(completion)
+                    for tensor in rebuilt:
+                        tensor.record_stream(caller)
+                    return rebuilt
+
+                op.dispatch_rebuilder = consume
+            if shared_weights and not operator_shared:
+                caller = torch.npu.current_stream()
+                shared_stream.wait_stream(caller)
             fp8_fp4_mega_moe(
-                y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation_clamp=args.swiglu_limit
+                y,
+                w1,
+                w2,
+                op,
+                *(shared_weights if operator_shared else ()),
+                cumulative_local_expert_recv_stats=counts,
+                activation_clamp=args.swiglu_limit,
             )
+            if shared_weights and not operator_shared:
+                with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
+                    # The framework accumulates the two shared input gradients before the routed residual.
+                    shared_x = SharedBackwardOrder.apply(x, y, caller, shared_stream)
+                    sw = tuple(w.view_as(w) for w in shared_weights) if args.microbatches else shared_weights
+                    if args.save_shared_gate_up:
+                        sy = local_mlp(shared_x, *sw)
+                    else:
+                        from torch.utils.checkpoint import checkpoint
+
+                        sy = checkpoint(local_mlp, shared_x, *sw, use_reentrant=False)
+                    if args.microbatches:
+                        branch.watch_shared_backward(sy, (shared_x, *sw), shared_stream)
+                caller.wait_stream(shared_stream)
+                sy.record_stream(caller)
+                y = (y.float() + sy.float()).bfloat16()
+            if args.framework_rebuild:
+                y.register_hook(prefetch)
+                op.dispatch_rebuilder = None
             return y, counts
 
-        def align_capture():
-            # Each rank finishes its own profiler export and reference hashes before capture.
-            torch.npu.synchronize()
-            dist.barrier(group=report_group)
+        names = ("y", "dx", "dtopk_weights", "dw1", "dw2") + (("shared_dw1", "shared_dw2") if shared_weights else ())
 
-        def step(with_counts=False, align_phases=False):
-            if align_phases:
-                align_capture()
+        def step(with_counts=False):
             y, counts = forward(with_counts)
-            if align_phases:
-                align_capture()
-            result = dict(
-                zip(("y", "dx", "dtopk_weights", "dw1", "dw2"), (y, *torch.autograd.grad(y, leaves, dy)), strict=True)
-            )
+            result = dict(zip(names, (y, *torch.autograd.grad(y, leaves, dy)), strict=True))
             if with_counts:
                 result["counts"] = counts
             return result
 
-        report = {"rank": rank}
+        report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
         if precision:
             partial = run_reference(
-                inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output, args.swiglu_limit, x_wire="mxfp8"
+                inputs,
+                x.device,
+                rank * args.expert_per_rank,
+                args.save_gmm1_output,
+                args.swiglu_limit,
+                x_wire="bf16",
             )
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
+            if shared_weights:
+                sy = local_mlp(x, *shared_weights)
+                sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared_weights), dy)
+                reference["y"] = (reference["y"].float() + sy.detach().cpu().float()).bfloat16()
+                reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
+                reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
+                del sy, sdx, sdw1, sdw2
             values = step(with_counts=True)
+            report["output_sha256"] = {name: digest(value) for name, value in values.items()}
             report["bitwise_equal"] = {
                 name: value.dtype == reference[name].dtype
                 and value.shape == reference[name].shape
-                and digest(value) == digest(reference[name])
+                and report["output_sha256"][name] == digest(reference[name])
                 for name, value in values.items()
             }
+            for name, same in report["bitwise_equal"].items():
+                if same:
+                    continue
+                actual = values[name].detach().contiguous().cpu()
+                expected = reference[name].detach().contiguous().cpu()
+                if actual.dtype != expected.dtype or actual.shape != expected.shape:
+                    report.setdefault("mismatch", {})[name] = {
+                        "actual": str((actual.shape, actual.dtype)),
+                        "expected": str((expected.shape, expected.dtype)),
+                    }
+                    continue
+                width = actual.element_size()
+                a, b = actual.view(torch.uint8).reshape(-1, width), expected.view(torch.uint8).reshape(-1, width)
+                count, first = 0, None
+                for start in range(0, len(a), 1 << 20):
+                    end = start + (1 << 20)
+                    different = (a[start:end] != b[start:end]).any(dim=1)
+                    n = int(different.sum())
+                    if n and first is None:
+                        first = start + int(different.nonzero()[0].item())
+                    count += n
+                report.setdefault("mismatch", {})[name] = {
+                    "elements": count,
+                    "first_flat_index": first,
+                    "actual": actual.flatten()[first].item(),
+                    "expected": expected.flatten()[first].item(),
+                }
             del values, reference, partial
         del inputs
-        if args.skip != "performance":
+        if args.microbatches and (args.skip != "performance" or args.timer):
+            grouped_samples(
+                args,
+                report,
+                forward,
+                lambda y: torch.autograd.grad(y, leaves, dy),
+                (w1, w2, *shared_weights),
+                branch,
+                report_group,
+                kernel_samples,
+                op,
+            )
+        elif args.skip != "performance":
             for _ in range(args.warmup):
                 step()
                 torch.npu.synchronize()
             dist.barrier()
+            torch.npu.reset_peak_memory_stats()
             samples = {scope: [] for scope in ("forward", "backward", "complete")}
             for _ in range(args.loops):
                 start, mid, end = (torch.npu.Event(enable_timing=True) for _ in range(3))
@@ -183,29 +378,27 @@ def main():
                 end.synchronize()
                 for scope, a, b in (("forward", start, mid), ("backward", mid, end), ("complete", start, end)):
                     samples[scope].append(a.elapsed_time(b))
+            stats = torch.npu.memory_stats()
+            report["peak_bytes"] = {
+                k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
+            }
             report["event_ms"] = samples
             report["kernel_ms"] = kernel_samples(
                 step, args.warmup, args.loops, args.output / f"rank_{rank}_profiler.json"
             )
-        if args.timer:
-            from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
-
-            plain = {name: digest(t) for name, t in step(with_counts=True).items()}
-            with TimerCapture(op) as capture:
-                timed = {name: digest(t) for name, t in step(with_counts=True, align_phases=True).items()}
-            capture.export(args.output / "timer")
-            report["timer_exact"] = plain == timed
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) for r in reports)
         if rank == 0:
             summary = {}
-            for kind in ("event_ms", "kernel_ms"):
+            for kind in ("event_ms", "kernel_ms", "weight_quant_ms"):
                 if kind in report:
                     summary[kind] = {
                         scope: event_stats([max(v) for v in zip(*(r[kind][scope] for r in reports), strict=True)])
                         for scope in report[kind]
                     }
+            if "peak_bytes" in report:
+                summary["peak_bytes"] = {k: max(r["peak_bytes"][k] for r in reports) for k in report["peak_bytes"]}
             output = dict(passed=passed, ep=world, config=vars(args), rank_max_rounds=summary, ranks=reports)
             (args.output / "report.json").write_text(json.dumps(output, default=str, indent=2) + "\n")
             print(
@@ -215,6 +408,7 @@ def main():
                         rank_max_p50_ms={
                             key: {scope: st["median"] for scope, st in scopes.items()}
                             for key, scopes in summary.items()
+                            if key.endswith("_ms")
                         },
                     )
                 ),

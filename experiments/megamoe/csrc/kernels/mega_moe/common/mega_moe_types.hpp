@@ -30,6 +30,10 @@ struct MegaMoeTimerSchema;
 class MegaMoeTrainTimerDevice;
 using AscendTimerDevice = BasicAscendTimerDevice<MegaMoeTimerSchema>;
 
+namespace MegaMoeSharedBF16 {
+struct ActivationCursor;
+}
+
 namespace MegaMoeImpl {
 
 using namespace AscendC;
@@ -117,6 +121,7 @@ struct GMMAddrInfo {
     __gm__ int32_t* gmm1TileStatus;
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
+    MegaMoeSharedBF16::ActivationCursor* sharedActivation = nullptr;
     GM_ADDR savedGateUp = nullptr;
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;

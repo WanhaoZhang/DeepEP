@@ -32,6 +32,7 @@
 #include "stage/mega_moe_send_mask.hpp"
 #include "stage/mega_moe_workspace_reset.hpp"
 #include "stage/mega_moe_shared_expert_input.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #include "stage/mega_moe_token_dispatch.hpp"
 #include "timer/ascend_timer_device.hpp"
 #include "stage/mega_moe_gmm1_activation.hpp"
@@ -76,14 +77,35 @@ public:
                                 GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeTilingData* tilingData,
                                 GM_ADDR tilingGM);
     __aicore__ inline void Process();
+    __aicore__ inline void ProcessWithSharedMX(const SharedBF16Args& shared)
+    {
+        tokenUnpermuteConfig_.sharedOutput = shared.output;
+        if (!shared.mxW2.data) {
+            Process();
+            return;
+        }
+        sharedMX_ = &shared;
+        tokenUnpermuteConfig_.sharedDownReady = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::Count));
+        sendMaskConfig_ = CreateSendMaskConfig(params_, aivCoreIdx_ / 2);
+        if constexpr (g_coreType == AIC) {
+            Catlass::Arch::Resource<Catlass::Arch::Ascend950> resource;
+            sharedResource_ = &resource;
+            Process();
+            MegaMoeSharedBF16::Fence();
+        } else {
+            // Shared MX quantization obtains its DMA/vector events from the active AIV pipe.
+            TPipe pipe;
+            Process();
+            MegaMoeSharedBF16::Fence();
+        }
+    }
     __aicore__ inline void SetTrainingTimer(MegaMoeTrainTimerDevice* timer)
     {
         trainingTimer_ = timer;
     }
-    __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp)
+    __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR routes, GM_ADDR gateUp)
     {
-        params_.workspaceInfo.savedDispatchDataPtr = dispatch;
-        params_.workspaceInfo.savedDispatchScalePtr = scales;
+        params_.workspaceInfo.savedDispatchBf16Ptr = dispatch;
         params_.workspaceInfo.savedRoutesPtr = routes;
         params_.workspaceInfo.savedGateUpPtr = gateUp;
         params_.workspaceInfo.savedPlaneRows = (uint64_t(params_.tilingData->maxOutputSize) + 31) / 32 * 32;
@@ -92,6 +114,17 @@ public:
     }
 
 private:
+    const SharedBF16Args* sharedMX_ = nullptr;
+    Catlass::Arch::Resource<Catlass::Arch::Ascend950>* sharedResource_ = nullptr;
+    __aicore__ inline GM_ADDR SharedFlag(SharedWaveFlag flag)
+    {
+        return reinterpret_cast<GM_ADDR>(sharedMX_->waveFlags) +
+               uint64_t(flag) * GetBlockNum() * INT_CACHELINE * sizeof(int32_t);
+    }
+    __aicore__ inline void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value)
+    {
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(SharedFlag(flag)) + worker * INT_CACHELINE, value);
+    }
     MegaMoeTrainTimerDevice* trainingTimer_ = nullptr;
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using DispatchBufferConfig = MegaMoeDispatchBufferConfig;
@@ -349,14 +382,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // 路由批次 Tensor 后依次放置 copyTmp 环形缓冲区和 32B metaInfo 环形缓冲区。
     // Tensor 用途：DispatchExpertTokens 中的动态 dispatch 环形缓冲区，配合
     // EVENT_ID0..EVENT_ID(bufferCount-1) 形成软流水；
-    // 只记基址：槽视图在热路径由 GetDispatchCopyBuffer 现场构造，
-    // Tensor 大小：bufferConfig.bufferCount 块（主线自适应 UB 预算给出的 2~6），
-    // 每块 tokenDispatchConfig_.quantTokenScaleAlignBytes；
-    // 该值即 Init() 算好的 Align256(token) + Align32(scale) + optional Align32(weight)，与 host
-    // CalcDispatchBufferConfig 的 copyBufferBytes 恒相等，故连续 ring 中每个槽位均保持 32B 对齐。
+    // Host 与 Device 使用相同的 slotBytes；BF16 槽还包含专家端 H 向量化的工作区。
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
-    uint32_t copyTmpTotalSize =
-        static_cast<uint32_t>(bufferConfig.bufferCount) * tokenDispatchConfig_.quantTokenScaleAlignBytes;
+    uint32_t copyTmpTotalSize = static_cast<uint32_t>(bufferConfig.bufferCount) * tokenDispatchConfig_.slotBytes;
     uint32_t expertTokenNumsOutTensorAddr = tokenDispatchScratch_.copyTmpBaseAddr + copyTmpTotalSize;
     uint32_t expertTokenNumsOutTensorSize = Ops::Base::CeilAlign(
         static_cast<uint64_t>(moeExpertPerRank_ * sizeof(int32_t)), static_cast<uint64_t>(ALIGN_32));
@@ -404,12 +432,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
     // 单个 xOutTensor 槽位与 dispatch 的 token-scale-weight 通信记录使用相同布局。
     uint32_t xOutTensorSize = quantProcessConfig_.quantTokenScaleAlignBytes;
     uint32_t xInAlignSize = Ops::Base::CeilAlign(k_, static_cast<uint32_t>(ALIGN_128)) * sizeof(bfloat16_t);
-    uint32_t expertPerCoreMax = Ops::Base::CeilDiv(worldSize_ * moeExpertPerRank_, blockAivNum_);
+    const uint32_t routeCores = sharedMX_ ? blockAivNum_ / 2 : blockAivNum_;
+    uint32_t expertPerCoreMax = CalcSendMaskExpertCapacity(params_.tilingData, routeCores);
     uint32_t sendCntAccSize =
         Ops::Base::CeilAlign(static_cast<int64_t>(expertPerCoreMax * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
 
     // 必须与 host SetAdaptiveBufferConfigs 的 quotient/remainder 分核保持一致。
-    bufferConfig = aivCoreIdx_ < params_.tilingData->sendMaskCoreCountWithExtraExpert
+    const uint32_t routeCore = sharedMX_ ? aivCoreIdx_ / 2 : aivCoreIdx_;
+    bufferConfig = routeCore < params_.tilingData->sendMaskCoreCountWithExtraExpert
                        ? params_.tilingData->sendMaskConfigForCoreWithExtraExpert
                        : params_.tilingData->sendMaskConfigForCoreWithoutExtraExpert;
     int32_t routeItemsPerBatch = bufferConfig.routeItemsPerBatch;
@@ -892,10 +922,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if (GetSubBlockIdx() == 1U) {
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
             PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+        } else if (sharedMX_) {
+            // AIV1 exchanges counts and starts Dispatch; AIV0 produces Down's MXFP8 input.
+            WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
+            if constexpr (!TopkWeightsPrefetch) {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_SHARED_SWIGLU);
+                MegaMoeSharedBF16::Activation<false>(*sharedMX_, GetBlockIdx() / 2, GetBlockNum());
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+                SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
+            }
         }
     }
 
+    MegaMoeSharedBF16::ActivationCursor activation{sharedMX_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
     GMMAddrInfo gmm1AddrInfo{};
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
+        if (sharedMX_ && GetSubBlockIdx() == 0U) gmm1AddrInfo.sharedActivation = &activation;
+    }
     GMMAddrInfo gmm2AddrInfo{};
     GMMAddrInfo combineAddrInfo{};
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -922,6 +965,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
+            if (gmm1AddrInfo.sharedActivation) {
+                auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
+                              countWorkspace_.blockIdx * INT_CACHELINE;
+                while (ReadGmByPassDCache(ready) == 0 && activation.RunTile()) {
+                }
+            }
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
         }
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
@@ -1014,6 +1063,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     if (lagGmm2 && wave != 0) finishWave(wave - 1, pending);
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
+        if (gmm1AddrInfo.sharedActivation) {
+            while (activation.RunTile()) {
+            }
+            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
+        }
+    }
     if (trainingTimer_ != nullptr) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
     if constexpr (!TopkWeightsPrefetch) {
         EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
@@ -1032,7 +1089,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 等待所有 rank 完成本轮输入准备，再读取远端 dispatch 数据。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
-    {
+    if (sharedMX_) {
+        if constexpr (g_coreType == AIC) {
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+            MegaMoeSharedBF16::Projections(*sharedMX_, *sharedResource_);
+            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
+        } else if (GetSubBlockIdx() == 1U) {
+            const AivJobContext routeJob{blockIdx_, blockNum_};
+            GatherAndSendExpertCompactRoutes(routeJob, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                             sendMaskScratch_, trainingTimer_);
+            PipeBarrier<PIPE_ALL>();
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
+                                           GetBlockIdx() - GetSubBlockIdx(),
+                                           SharedFlag(SharedWaveFlag::InputHandshake));
+        }
+    } else {
         MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
     }
@@ -1049,6 +1122,26 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
     }
+    if (sharedMX_) {
+        if constexpr (g_coreType == AIC) {
+            WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::ActivationDone), GetBlockNum());
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
+            MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_);
+            const auto& s = *sharedMX_;
+            const auto down = MegaMoeTrainW8A8::MakeParams(
+                reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
+                reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
+                reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f);
+            const uint32_t nTiles = CeilDiv(s.h, 256U);
+            const uint32_t total = CeilDiv(s.m, 256U) * nTiles;
+            for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
+                const uint32_t group = job / nTiles;
+                gemm.Run(down, job, group, job % nTiles);
+                SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+                AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE, 1);
+            }
+        }
+    }
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -1061,10 +1154,27 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
-    QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
-        aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_);
-    GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_, sendMaskScratch_,
-                                     trainingTimer_);
+    const SharedMXPair sharedX = sharedMX_ && sharedMX_->useRoutedQuantizedX ? sharedMX_->mxX : SharedMXPair{};
+    if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
+        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+    } else {
+        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+    }
+    if (!sharedMX_) {
+        GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                         sendMaskScratch_, trainingTimer_);
+    } else if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 0U) {
+            for (uint32_t g = GetBlockIdx() / 2; g < CeilDiv(sharedMX_->m, 256U); g += GetBlockNum()) {
+                WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
+            }
+            for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
+                SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
+            }
+        }
+    }
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if (sharedExpertNum_ > 0) {
         // 可选：为共享专家拆分连续布局的输入数据与 scale。
@@ -1087,10 +1197,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         }
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
-        MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
-        UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
-        UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        {
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+            UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+            UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+                tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        }
     }
     // 恢复入口时保存的溢出模式。
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);

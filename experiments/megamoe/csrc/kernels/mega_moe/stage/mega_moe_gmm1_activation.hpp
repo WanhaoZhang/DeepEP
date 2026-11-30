@@ -24,6 +24,7 @@
 #include "../epilogue/block_epilogue_activation_mx_quant.hpp"
 #include "../epilogue/block_saved_gate_up_mxfp8.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "mega_moe_shared_bf16.hpp"
 
 namespace MegaMoeImpl {
 
@@ -625,6 +626,10 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
     int32_t roundTag = static_cast<int32_t>(expertIdx + 1);
+    if (auto* shared = gmmAddrInfo.sharedActivation) {
+        while (ReadGmByPassDCache(statusAddr) != roundTag && shared->RunTile()) {
+        }
+    }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }

@@ -12,7 +12,9 @@
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
 #include "epilogue/block_epilogue_swiglu_w8a8_backward.hpp"
 #include "epilogue/topk_grad_reduce.hpp"
+#include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -55,9 +57,11 @@ __aicore__ inline void VectorWait(uint16_t flag = 4)
 
 class FusedTrain {
 public:
-    __aicore__ inline FusedTrain(const TrainParams& args, MegaMoeTrainTimerDevice* timer)
+    __aicore__ inline FusedTrain(const TrainParams& args, MegaMoeTrainTimerDevice* timer,
+                                 Catlass::Arch::Resource<Arch>* resource = nullptr)
         : a(args),
           timer_(timer),
+          cubeResource_(resource),
           peer(args.world, args.maxTokens, args.hidden, args.topk, args.experts, args.topkWeightType)
     {
     }
@@ -66,8 +70,9 @@ public:
 private:
     TrainParams a;
     MegaMoeTrainTimerDevice* timer_;
+    Catlass::Arch::Resource<Arch>* cubeResource_;
     PeerLayout peer;
-    KernelGemm cubeGemm;
+    KernelGemm* cubeGemm = nullptr;
     Quant quant;
     struct HpTokenConsumer {
         static constexpr bool enabled = true;
@@ -148,12 +153,21 @@ private:
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
     __aicore__ inline void PublishDy();
-    __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping);
+    static constexpr uint32_t kReplayBatchRows = 32;
+    __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert);
+    template <class Visit>
+    __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
+                                                  const Visit& visit) const;
+    __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
+    __aicore__ inline void PrepareSharedGradientInputs();
+    __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
     __aicore__ inline void CombinePipelined(bool backward);
     __aicore__ inline void CopyTopkGradient();
     __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
+    __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
+                                          uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore);
     __aicore__ inline void TokenQuantRange(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                            uint32_t workers, uint32_t expert = 0xffffffffU);
     __aicore__ inline void DecodeRange(uint64_t q, uint64_t scale, uint64_t out, uint32_t width, uint32_t worker,
@@ -188,15 +202,35 @@ private:
     __aicore__ inline void WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
     __aicore__ inline void WaitWorkers(uint32_t section, uint32_t e, uint32_t count);
 
+    using WavePlan = MegaMoeImpl::StagedBackwardWavePlan<256>;
+    struct ExpertPeerEnds {
+        const FusedTrain& train;
+        uint32_t expert;
+        __aicore__ inline uint32_t Get(uint32_t peer) const
+        {
+            return train.SourceRow(expert, peer + 1);
+        }
+    };
+    __aicore__ inline void PrepareWavePlans();
+    __aicore__ inline WavePlan LoadWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const;
     __aicore__ inline void DispatchTiles();
+    __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
+                                               uint32_t columns);
     __aicore__ inline void RecomputeGateUp();
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    uint32_t dw2Donor_ = 0;
+    uint32_t dw2Job_ = 0;
+    uint32_t dw2Producers_ = 0;
+    __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
+    __aicore__ inline bool CanBorrowDw2(uint32_t currentExpert);
+    __aicore__ inline void WaitDhpInput(uint32_t e, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
     __aicore__ inline void PrepareDExpert(uint32_t e);
     __aicore__ inline bool SendNextDxTile(uint32_t& expert, uint32_t& sequence, bool wait);
     __aicore__ inline void ComputeDBTiles();
-    __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence);
+    __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
+                                                bool replayPerExpert);
     __aicore__ inline void ComputeWgrad();
     __aicore__ inline void BackwardPipeline();
 };
@@ -281,14 +315,104 @@ __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uin
     SyncFunc<HardEvent::MTE2_V>();
 }
 
-// Source-side grouping: scan local bulk-loaded IDs in parallel by global
-// expert, publish stable route lists/counts, never scalar-scan remote IDs.
 __aicore__ inline void FusedTrain::PublishDy()
 {
     const uint64_t bytes = uint64_t(a.tokens) * a.hidden * sizeof(bfloat16_t);
     for (uint64_t off = uint64_t(VCore()) * 16384; off < bytes; off += uint64_t(VCores()) * 16384) {
         const uint32_t count = bytes - off < 16384 ? bytes - off : 16384;
         Copy(reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq)) + off, a.x + off, count);
+        if (a.replaySourceX) {
+            Copy(reinterpret_cast<uint64_t>(Peer(a.rank, peer.replayX)) + off, a.replaySourceX + off, count);
+        }
+    }
+}
+
+__aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert)
+{
+    constexpr uint32_t batchRows = kReplayBatchRows;
+    constexpr uint32_t chunkBytes = 16 * 1024;
+    const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
+    GlobalTensor<int32_t> maps;
+    maps.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
+    maps.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    LocalTensor<int32_t> records{TPosition::VECIN, 2 * chunkBytes, batchRows * a.mapStride};
+    GlobalTensor<uint8_t> dst;
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.replayRows));
+    dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    SyncFunc<HardEvent::S_MTE2>();
+    SyncFunc<HardEvent::V_MTE2>();
+    SyncFunc<HardEvent::MTE3_MTE2>();
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t slot = 0;
+    uint32_t lastPeer = UINT32_MAX;
+    uint64_t peerBase = 0;
+    const auto copyBatch = [&](uint32_t begin, uint32_t rows) __aicore__ {
+        const DataCopyExtParams mapCopy{1, rows * a.mapStride * uint32_t(sizeof(int32_t)), 0, 0, 0};
+        SyncFunc<HardEvent::S_MTE2>();
+        DataCopyPad(records, maps[uint64_t(begin) * a.mapStride], mapCopy,
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SyncFunc<HardEvent::MTE2_S>();
+        for (uint32_t i = 0; i < rows; ++i) {
+            const uint32_t rank = records.GetValue(i * a.mapStride);
+            const uint32_t token = records.GetValue(i * a.mapStride + 1);
+            if (rank != lastPeer) {
+                peerBase = reinterpret_cast<uint64_t>(Peer(rank, peer.replayX));
+                lastPeer = rank;
+            }
+            GlobalTensor<uint8_t> source;
+            source.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(peerBase) + uint64_t(token) * rowBytes);
+            source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            for (uint32_t off = 0; off < rowBytes; off += chunkBytes) {
+                const uint32_t bytes = rowBytes - off < chunkBytes ? rowBytes - off : chunkBytes;
+                const auto id = slot ? EVENT_ID1 : EVENT_ID0;
+                const DataCopyExtParams copy{1, bytes, 0, 0, 0};
+                LocalTensor<uint8_t> tmp{TPosition::VECIN, slot * chunkBytes, chunkBytes};
+                // The previous local write owns this slot until MTE3 completes.
+                WaitFlag<HardEvent::MTE3_MTE2>(id);
+                DataCopyPad(tmp, source[off], copy, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_MTE3>(id);
+                WaitFlag<HardEvent::MTE2_MTE3>(id);
+                DataCopyPad(dst[uint64_t(begin + i) * rowBytes + off], tmp, copy);
+                SetFlag<HardEvent::MTE3_MTE2>(id);
+                slot ^= 1;
+            }
+        }
+    };
+    if (expert < a.experts) {
+        const uint32_t base = Begin(expert);
+        ForEachExpertPeerRange(expert, worker, workers, [&](uint32_t, uint32_t first, uint32_t end) __aicore__ {
+            for (uint32_t row = first; row < end; row += batchRows) {
+                copyBatch(base + row, end - row < batchRows ? end - row : batchRows);
+            }
+        });
+    } else {
+        // The same worker copies and feature-quantizes each whole-rank replay batch.
+        const uint32_t rows = Total();
+        for (uint32_t row = worker * batchRows; row < rows; row += workers * batchRows) {
+            copyBatch(row, rows - row < batchRows ? rows - row : batchRows);
+        }
+    }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
+}
+
+__aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t workers)
+{
+    if (a.replaySourceX) {
+        MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
+        ReplaySourceRows(worker, workers, UINT32_MAX);
+    }
+    if (a.saveMode != kSaveNone) return;
+    // Keep each copied row batch on its producer until H-axis quantization finishes.
+    const uint32_t activeRows = Total();
+    for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {
+        const uint32_t remaining = activeRows - first;
+        const uint32_t count = remaining < kReplayBatchRows ? remaining : kReplayBatchRows;
+        const uint64_t offset = uint64_t(first) * a.hidden;
+        MegaMoeSharedBF16::QuantizeFeatures(a.replayRows + offset * sizeof(bfloat16_t),
+                                            MegaMoeSharedBF16::Offset({a.xq, a.sx}, offset), count, a.hidden, 0, 1);
     }
 }
 

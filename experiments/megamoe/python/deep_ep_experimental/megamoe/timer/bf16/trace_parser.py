@@ -34,7 +34,12 @@ def decode(path, rank):
     fixed_count = header[5]
     if (
         header[4] not in (0, 1)
-        or fixed_count not in (p.FIXED_NAMES.index("AIV_RESET") + 1, len(p.FIXED_NAMES))
+        or fixed_count
+        not in (
+            p.FIXED_NAMES.index("AIV_RESET") + 1,
+            p.FIXED_NAMES.index("AIV_SAVE_DISPATCH_WEIGHTS") + 1,
+            len(p.FIXED_NAMES),
+        )
         or header[6:8] != [len(p.DYNAMIC_NAMES), p.METADATA_WORDS]
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
@@ -92,6 +97,12 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
+            if name == "AIV_SWIGLU" and task.get("task_flags") == 0x1000:
+                name = "AIV_SHARED_SWIGLU"
+                task["coordinate_system"] = "local_tokens"
+                task.pop("expert_id")
+            if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
+                name = "AIV_BW_REDISPATCH_X"
             wave = {}
             if with_waves:
                 wave_id = raw[layout["waves"] + core * layout["wave_stride"] + slot]
@@ -159,7 +170,11 @@ def chrome_events(events, origin, *, include_wait=True):
             if end <= start:
                 continue
             task = event["task"]
-            label = name + (f" e{task['expert_id']} m{task['row_start']} n{task['n_start']}" if task else "")
+            label = name
+            if task:
+                if "expert_id" in task:
+                    label += f" e{task['expert_id']}"
+                label += f" m{task['row_start']} n{task['n_start']}"
             if name == "AIC_BW_DW2" and event.get("wave_id", -1) >= 0:
                 label = label.replace(name, name + "_EARLY", 1)
             if event.get("wave_id", -1) >= 0:

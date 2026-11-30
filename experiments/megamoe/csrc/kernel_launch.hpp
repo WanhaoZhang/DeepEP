@@ -5,6 +5,7 @@
 
 #pragma once
 #include <cstdint>
+#include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
 // Host 和 Bisheng 共享唯一入口声明；FP8 scale 非空时绕过输入量化。
 extern "C" void mega_moe_kernel_do(uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context,
@@ -12,14 +13,16 @@ extern "C" void mega_moe_kernel_do(uint32_t block_dim, uint32_t ub_bytes, void* 
                                    uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1, uint8_t* weight_scales2,
                                    uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
                                    uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums,
-                                   uint8_t* workspace, uint8_t* timer, const uint8_t* tiling_host, uint64_t ffts_addr);
+                                   uint8_t* workspace, uint8_t* timer, const uint8_t* tiling_host, uint64_t ffts_addr,
+                                   const MegaMoeImpl::SharedBF16Args* shared);
 
 extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context,
                                                   uint8_t* x, uint8_t* ids, uint8_t* p, uint8_t* w1, uint8_t* w2,
                                                   uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts,
                                                   uint8_t* workspace, uint8_t* dispatch, uint8_t* scales,
                                                   uint8_t* routes, uint8_t* gate_up, const uint8_t* tiling_host,
-                                                  uint64_t ffts_addr, uint8_t* timer);
+                                                  uint64_t ffts_addr, uint8_t* timer,
+                                                  const MegaMoeImpl::SharedBF16Args* shared);
 
 extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
                                                 uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,

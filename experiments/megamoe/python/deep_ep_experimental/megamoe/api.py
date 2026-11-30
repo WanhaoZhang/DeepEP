@@ -31,7 +31,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 5:
+    if getattr(extension, "api_protocol", None) != 7:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -104,6 +104,9 @@ class SymmBuffer:
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
+        save_shared_gate_up: bool = True,
+        dispatched_x_save_type: str = "bf16",
+        shared_precision: str = "mxfp8",
     ):
         import torch
         import torch.distributed as dist
@@ -131,8 +134,18 @@ class SymmBuffer:
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if bf16 and num_shared_experts:
+                raise ValueError("Shared experts require an FP8 routed path")
+            if mma_type == "fp8xfp8" and num_shared_experts > 1:
+                raise ValueError("W8A8 accepts one local BF16 shared MLP")
+            if dispatched_x_save_type not in ("bf16", "mxfp8") or (
+                dispatched_x_save_type == "mxfp8" and not w8a8_training
+            ):
+                raise ValueError("dispatched_x_save_type=mxfp8 requires W8A8 training")
+            if type(save_shared_gate_up) is not bool:
+                raise TypeError("save_shared_gate_up must be bool")
+            if shared_precision not in ("mxfp8", "bf16"):
+                raise ValueError("shared_precision must be mxfp8 or bf16")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
             if (
@@ -177,6 +190,9 @@ class SymmBuffer:
             max_recv_tokens,
             debug_collectives,
             save_dispatched_x,
+            save_shared_gate_up,
+            dispatched_x_save_type,
+            shared_precision,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -197,8 +213,8 @@ class SymmBuffer:
             )
         elif w8a8_training:
             dimensions = (size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
-            forward_bytes = ext.w8a8_training_buffer_size(*dimensions)
-            capacity = forward_bytes + ext.w8a8_backward_buffer_size(*dimensions)
+            forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x)
+            capacity = forward_bytes + ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -211,6 +227,12 @@ class SymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
+        self.save_shared_gate_up = save_shared_gate_up
+        self.shared_precision = shared_precision
+        # Bound per forward so interleaved microbatches keep their own shared backward provider.
+        self.shared_backward = None
+        self.shared_forward = None
+        self.dispatched_x_save_type = dispatched_x_save_type
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -267,7 +289,10 @@ class SymmBuffer:
 
             validate_buffer_inputs(self, bs)
             return prepare_plan(self, bs, limit, save_type)
-        key = (bs, self.max_recv_tokens) if self._w8a8_training else bs
+        shared_experts = self.num_shared_experts
+        if self._w8a8_training and self.shared_forward is not None:
+            shared_experts = 0
+        key = (bs, self.max_recv_tokens, shared_experts) if self._w8a8_training else bs
         if self._plan_key == key:
             return
         # 只保留当前 BS 的计划，不让不同 BS 的最坏容量 workspace 累积占满 HBM。
@@ -283,7 +308,7 @@ class SymmBuffer:
             self.group.size(),
             self.num_max_tokens_per_rank,
             self.mma_type == "fp8xfp4",
-            self.num_shared_experts,
+            shared_experts,
             self.ranks_per_node,
             ext.ffts_config(),
             address,
@@ -606,18 +631,36 @@ def _run(
     if sym_buffer._w8a8_training:
         from ._w8a8 import run
 
-        if timer is not None or shared_l1_weights is not None or shared_l2_weights is not None:
-            raise ValueError("W8A8 training supports routed experts without a timer")
+        if timer is not None:
+            raise ValueError("Use TimerCapture for W8A8 training")
         if out is None:
             out = torch.empty_like(x)
-        return run(out, x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, cumulative_stats, None)
+        return run(
+            out,
+            x,
+            topk_idx,
+            topk_weights,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            cumulative_stats,
+            None,
+            shared_l1_weights,
+            shared_l2_weights,
+        )
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     w1, s1 = _pair(l1_weights, "l1_weights")
     w2, s2 = _pair(l2_weights, "l2_weights")
     shared = (None, None, None, None)
     if (shared_l1_weights is None) != (shared_l2_weights is None):
         raise ValueError("Supply both shared weight pairs, or neither")
-    if shared_l1_weights is not None:
+    if shared_l1_weights is not None and sym_buffer.mma_type == "fp8xfp8":
+        if data.dtype != torch.bfloat16 or scales is not None:
+            raise ValueError("Pass original BF16 x for the BF16 shared expert")
+        if not isinstance(shared_l1_weights, torch.Tensor) or not isinstance(shared_l2_weights, torch.Tensor):
+            raise TypeError("W8A8 shared weights are BF16 tensors")
+        shared = (shared_l1_weights, shared_l2_weights, None, None)
+    elif shared_l1_weights is not None:
         sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
         sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
         shared = (sw1, sw2, ss1, ss2)
@@ -687,7 +730,12 @@ def _run(
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
             b._prepare(data.shape[0])
-            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out)
+            extra = ()
+            if shared[0] is not None and b.mma_type == "fp8xfp8" and b.shared_precision == "mxfp8":
+                from ._w8a8 import _shared_operand
+
+                extra = ((*_shared_operand(shared[0]), *_shared_operand(shared[1])),)
+            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *extra)
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
@@ -738,8 +786,8 @@ def fp8_fp4_mega_moe(
     if sym_buffer._w8a8_training:
         from ._w8a8 import run
 
-        if timer is not None or shared_l1_weights is not None or shared_l2_weights is not None:
-            raise ValueError("W8A8 training supports routed experts without a timer")
+        if timer is not None:
+            raise ValueError("Use TimerCapture for W8A8 training")
         run(
             y,
             sym_buffer.x[:bs] if x is None else x,
@@ -750,6 +798,8 @@ def fp8_fp4_mega_moe(
             sym_buffer,
             cumulative_local_expert_recv_stats,
             activation_clamp,
+            shared_l1_weights,
+            shared_l2_weights,
         )
         return
     if activation_clamp is not None:

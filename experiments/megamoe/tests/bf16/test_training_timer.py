@@ -70,6 +70,40 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
     )
 
 
+def test_shared_activation_fragments_keep_the_physical_lane(timer, tmp_path):
+    raw, layout = raw_buffer(timer, with_waves=True)
+    family = timer.p.DYNAMIC_NAMES.index("AIV_SWIGLU")
+    for index, wave in enumerate((0, -1)):
+        put_event(
+            timer, raw, layout, "AIV_SWIGLU", index, 102000 + 4000 * index, 104000 + 4000 * index, wave=wave, core=1
+        )
+        offset = layout["metadata"] + ((len(timer.p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * 7
+        raw[offset + 5] = 0x1000
+    path = tmp_path / "rank_0_forward_time.bin"
+    path.write_bytes(raw.tobytes())
+    events, _ = timer.decode(path, 0)
+    trace = timer.wave_events(timer.chrome_events(events, 100000))
+    assert [(e["tid"], e["ts"], e["dur"]) for e in trace] == [("group_0_AIV_0", 2, 2), ("group_0_AIV_0", 6, 2)]
+    assert all(e["args"]["event_family"] == "AIV_SHARED_SWIGLU" and "expert_id" not in e["args"] for e in trace)
+
+
+def test_backward_replay_and_dy_dispatch_on_the_same_lane(timer, tmp_path):
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True)
+    lane = 2
+    family = timer.p.DYNAMIC_NAMES.index("AIV_BW_DISPATCH")
+    put_event(timer, raw, layout, "AIV_BW_DISPATCH", 0, 101000, 103000, core=lane, wave=1)
+    put_event(timer, raw, layout, "AIV_BW_DISPATCH", 1, 104000, 107000, core=lane)
+    slot = (lane * len(timer.p.DYNAMIC_NAMES) + family) * layout["capacity"] + 1
+    raw[layout["metadata"] + slot * timer.p.METADATA_WORDS + 5] = 0x2000
+    path = tmp_path / "rank_0_backward_time.bin"
+    path.write_bytes(raw.tobytes())
+    events = timer.export_rank(tmp_path, 0)
+    assert [(e["args"]["event_family"], e["args"]["expert_id"], e["tid"], e["dur"]) for e in events] == [
+        ("AIV_BW_DISPATCH", 2, "group_0_AIV_1", 2),
+        ("AIV_BW_REDISPATCH_X", 2, "group_0_AIV_1", 3),
+    ]
+
+
 def test_schema_matches_device_header(timer):
     header = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
         encoding="utf-8"

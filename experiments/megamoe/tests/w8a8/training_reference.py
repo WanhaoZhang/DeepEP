@@ -57,6 +57,42 @@ def mx_matmul(left, right):
     )
 
 
+def _routed_forward_swiglu(gate_up, limit):
+    if gate_up.device.type == "cpu":
+        return _swiglu_fp32(gate_up, limit)
+
+    from cann_ops_nn import clipped_swiglu
+
+    # Match FSDPTurbo's contiguous Gate/Up and pre-SiLU clipping. The unused
+    # bound for unclipped inputs covers the full finite BF16 GMM1 output range.
+    return clipped_swiglu(
+        gate_up.float(),
+        group_index=None,
+        dim=-1,
+        alpha=1.0,
+        limit=limit if limit > 0 else torch.finfo(torch.float32).max,
+        bias=0.0,
+        interleaved=False,
+        clamp_mode=0,
+    )
+
+
+class SharedMXLinear(torch.autograd.Function):
+    """Dense shared projection using independently quantized forward, dgrad and wgrad operands."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return mx_matmul(feature_quant(x), feature_quant(weight))
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, weight = ctx.saved_tensors
+        dx = mx_matmul(feature_quant(dy), feature_quant(weight.T))
+        dw = mx_matmul(token_quant(dy), token_quant(x))
+        return dx, dw
+
+
 @torch.no_grad()
 def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16"):
     """Return route results and rank-local weight gradients on CPU."""
@@ -86,7 +122,7 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
         w1e, w2e = w1[expert].to(device), w2[expert].to(device)
         x_feature, w1_forward = feature_quant(xr), feature_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
-        forward_hp = (_swiglu_fp32(raw, swiglu_limit) * prob.float()).to(raw.dtype)
+        forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
         y = mx_matmul(feature_quant(forward_hp), feature_quant(w2e))
 
         clip_source = None

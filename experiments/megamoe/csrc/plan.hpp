@@ -24,6 +24,9 @@ namespace deepep::megamoe {
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
+void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub);
+void ConfigureSharedMXRouting(MegaMoeTilingData& tiling, uint32_t ub);
+
 struct W8A8ForwardState {
     torch::Tensor counts;
     torch::Tensor dispatch;
@@ -45,12 +48,14 @@ public:
         torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
-        c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out);
+        c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
+        const std::vector<torch::Tensor>& shared_mx = {});
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
-                                      bool fp32_topk, const StreamAllocations& inputs);
+                                      bool fp32_topk, const StreamAllocations& inputs,
+                                      const std::vector<torch::Tensor>& shared);
 
     int64_t workspace_bytes() const
     {
@@ -58,6 +63,7 @@ public:
     }
 
 private:
+    bool fits_bf16_dispatch_ = false;
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
     c10::optional<c10::Stream> training_plan_stream_;
@@ -67,7 +73,7 @@ private:
 };
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool w8a8_training = false);
+                    bool w8a8_training = false, bool bf16_dispatch = false);
 
 // The owner lends a separate region in the same SHMEM allocation. This
 // plan outlives per-batch Wave plans and owns the backward launch epoch.
@@ -77,10 +83,11 @@ public:
                      int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts);
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
-        torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, torch::Tensor scales, torch::Tensor maps,
-        torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
+        torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
+        torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
-        const StreamAllocations& inputs);
+        const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
+        bool source_replay, const std::vector<torch::Tensor>& token_pair);
 
 private:
     PlatformInfo platform_;
@@ -92,14 +99,17 @@ private:
     uint32_t topk_;
     uint32_t experts_;
     uint32_t generation_ = 0;
+    int64_t window_bytes_ = 0;
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;
     uint64_t ffts_;
 };
 
-int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden);
+int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                                  bool replay = false);
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute);
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute,
+                                int64_t sharedElements = 0);
 
 }  // namespace deepep::megamoe
 

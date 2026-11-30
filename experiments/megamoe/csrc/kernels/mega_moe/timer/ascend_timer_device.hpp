@@ -196,8 +196,14 @@ private:
 class MegaMoeTrainTimerFixedScope {
 public:
     __aicore__ inline MegaMoeTrainTimerFixedScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::FixedTiming type)
-        : timer_(g_coreType == AscendC::AIV ? timer : nullptr), type_(type)
+        : timer_(timer), type_(type)
     {
+        const bool cubeStage =
+            type == MegaMoeTrainTimer::AIC_SHARED_GATE_UP || type == MegaMoeTrainTimer::AIC_SHARED_DOWN ||
+            type == MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS || type == MegaMoeTrainTimer::AIC_BW_SHARED_GRADS;
+        if ((g_coreType == AscendC::AIC) != cubeStage) {
+            timer_ = nullptr;
+        }
         if (timer_ != nullptr) {
             timer_->Start(type_);
         }

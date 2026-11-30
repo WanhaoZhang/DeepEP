@@ -10,7 +10,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理与训练 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
+| W8A8 推理与训练 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 可选 1 个本地共享专家，默认 MXFP8 投影，也支持 BF16 投影 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
 ## 1. 输入、输出与公开接口
@@ -39,7 +39,7 @@ def fp8_fp4_mega_moe(
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
+| `shared_l1_weights / shared_l2_weights` | W4A8 使用两对量化权重和 scale。W8A8 使用两份 BF16 权重，形状为 `[1,2I_shared,H]` 和 `[1,H,I_shared]`，同时传入原始 BF16 X。默认关闭共享专家 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
@@ -110,12 +110,20 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
 沿用 `fp8_fp4_mega_moe`。`SymmBuffer` 使用 `mma_type="fp8xfp8"`、`need_grad=True`，X、W1、W2 传原始 BF16 Tensor。框架可在创建 buffer 时通过 `max_recv_tokens` 指定每卡的接收容量，该值须覆盖路由最集中的 rank 实际收到的行数。省略时使用自动容量。
 
-- `save_dispatched_x=True` 保留专家端的 FP8 X、E8M0 scale 和 TopK weight。设为 `False` 时，框架为本次前向设置无参的 `sym_buffer.dispatch_rebuilder`。反向调用它获取三个连续 Tensor，形状依次为 `[R,H]`、`[R,H/32]`、`[R]`，其中 `R` 是专家端实际接收行数，TopK weight 的 dtype 与前向输入一致。按本地专家、源 EP rank、源内 token 和 TopK slot 排序，三个 Tensor 的第 `i` 行对应同一条路由。算子保留前向的路由表及专家行偏移。异步重建由回调安排完成等待，再交给反向读取。
+- `save_dispatched_x=True`（默认）只 Dispatch 一次 BF16 X。每条通信记录附带该 token 的 TopK 权重（线上为 FP32）。专家端从收到的 X 沿 H 量化供 GMM1 使用，按规范行序保存 X 和对应 slot 的 p。`dispatched_x_save_type="bf16"` 保存原始 X；`"mxfp8"` 从原始 BF16 生成反向所需方向及 scale。路由 `mxfp8` 需要 token 向 X 计算 dW1，`none` 还需要 H 向 X 重算 Gate/Up。
+- `save_dispatched_x=False` 时，每个前向独立记录框架的 `dispatch_rebuilder`。回调等重建完成后返回 `(X_bf16, p)`，或 `(X_h, scale_h, X_token, scale_token, p)`。保存 Gate/Up 时 H 向两项可传 `None`。未提供回调时，反向复用前向的路由表和同行 p，从源卡直接重传原始 BF16 X。共享专家融合与 X 的来源可独立选择。
+- X 和 p 采用本地专家、源 rank、源 token/slot 的顺序。token 向对每个专家独立补零到 64 行，转置为 `[H, padded_rows]` 后每 32 个 token 量化；各专家的数据和 scale 分别展平拼接。H 向与 token 向均直接量化原始 BF16。旧三元组 `(X_h, scale_h, p)` 保留原有的 H 向解码再沿 token 量化语义。
+- 共享专家使用 `num_shared_experts=1`，共享 Gate/Up 默认以 BF16 保存。`save_shared_gate_up=False` 时，反向从本地 X 和共享 W1 重算。该选项独立于路由专家的 `gmm1_save_type`。共享权重的 GMM1 输出通道按 Gate、Up 排列。
+- W8A8 共享投影默认使用 MXFP8，三个投影分别舍入到 BF16。前向把本地 Gate/Up 投影与路由准备并行，Down 投影与路由输出还原并行。`shared_precision="bf16"` 可选用 BF16 共享投影。
+- 共享专家融合前向时，路由 Wave 按接收容量分配临时区。路由传 MXFP8 X 时，共享投影复用源卡 H 向量化结果；路由传 BF16 X 时，共享投影在源卡量化，路由 GMM1 在专家卡量化。框架执行共享前向时，路由临时区仍按原条件使用 8 槽。
+- 前向融合后，框架可在调用前设置 `sym_buffer.shared_backward`。回调接收本地 X、两份共享权重、保存的 Gate/Up（重算时为 `None`）、dY 和裁剪上限，返回等待函数。等待函数返回共享 dX、dW1、dW2。反向先发起共享回调，框架可将共享计算与 X 重传重叠。算子在启动路由反向 kernel 前调用等待函数，路由 kernel 结束后合并两支 dX。未设置回调时，共享梯度在反向 kernel 内计算。每次前向分别记录其共享回调和路由重传回调。
 - `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向从 BF16 W1、W2 量化出转置方向的权重，分别用于 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。
 
 多机训练时，若 EP rank 按节点连续编号，每台机器在该 EP 组内有相同数量的 rank，构造 `SymmBuffer` 时将 `ranks_per_node` 设为这个数量。例如两机各 8 个 EP rank 时传 8，前向 Dispatch 会交错访问两台机器的源 rank。其他分组布局沿用默认值 0。
 
 W8A8 训练的权重量化、前向和反向均在调用方当前 NPU 流上执行。同一 buffer 切换调用流时，新流等待上一条流已提交的工作。MXFP8 反向复用解码后的 Gate/Up；开启裁剪时，梯度沿用前向保存的裁剪掩码。
+
+路由专家设为 `gmm1_save_type="mxfp8"` 时，反向按 Wave 衔接 dO Dispatch、dHp 和 SwiGLUGrad。dO 的一个专家内 256 行块到齐后，AIC 即可计算对应的 dHp，AIV 按已完成的 tile 消费结果。权重梯度仍沿完整专家的规范行序归约。`gmm1_save_type="none"` 沿用整专家 GMM1 重算和原反向调度。共享专家的 `save_shared_gate_up` 独立控制共享分支的保存与重算。
 
 <a name="bf16前向与训练"></a>
 
@@ -375,12 +383,14 @@ torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_trai
     --routing-mode balanced --max-recv-tokens 24576 --save-gmm1-output mxfp8 --output results/w8a8-mxfp8
 ```
 
-`--save-gmm1-output none` 验证 GMM1 重算；`--no-save-dispatched-x` 使用框架重建的 Dispatch 数据。`report.json` 保留各 rank 的逐 bit 结果、原始耗时和汇总。
+`--save-gmm1-output none` 验证 GMM1 重算；`--no-save-dispatched-x` 使用算子重传，叠加 `--framework-rebuild` 使用框架重建。保存 Dispatch 时，`--dispatched-x-save-type bf16|mxfp8` 选择专家端保存的格式。NPU 路由激活精度对照使用 `cann_ops_nn.clipped_swiglu`。`report.json` 保留各 rank 的逐 bit 结果、原始耗时和汇总。
+
+W8A8 可用 `--microbatches 3` 连做三次前向，再逆序做三次反向。每次等最慢 rank 完成，相邻同向调用间隔 2 ms，前后向切换间隔 10 ms。报告单列权重量化、原生调用 Event、融合 kernel 和包含框架共享专家及重传的完整调用。人工间隔在 Event 之外，权重按本次固定输入预量化。 加 `--timer` 时，复用相同的权重和调用间隔，采最后一次前向及其对应的第一次反向；默认每组三个 microbatch。
 
 Ascend950 设备验证按配置分别记录：
 
 - 构建安装检查基础包与 MegaMoE wheel，以及 MegaMoE 启用时 Timer 开、关两种构建。
-- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；共享专家用例只在 W4A8 下运行。
+- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；W4A8 推理和 W8A8 训练分别验证各自的共享专家路径。
 - 生命周期检查同一 buffer 切换 B、多流使用、初始化与销毁，以及多机长时间运行。
 - 各 EP 规模分别核验。性能对照固定输入、软件版本和计时范围，分别记录各测试入口的性能指标。
 

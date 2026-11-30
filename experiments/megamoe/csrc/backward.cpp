@@ -2,6 +2,8 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "shared_bf16.hpp"
 #include "check.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
@@ -166,11 +168,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
 
 namespace deepep::megamoe {
 
-int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                                  bool replay)
 {
     // Reuse the forward dimension validation and reserve space for FP32 dP.
     (void)buffer_size(world, experts, tokens, topk, hidden, true);
-    return MegaMoeTrainW8A8::PeerLayout(world, tokens, hidden, topk, experts, 1).total;
+    return MegaMoeTrainW8A8::PeerLayout(world, tokens, hidden, topk, experts, 1, replay).total;
 }
 
 W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn,
@@ -184,6 +187,7 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
       ffn_(ffn),
       topk_(topk),
       experts_(experts),
+      window_bytes_(bytes),
       ffts_(ffts)
 {
     const int64_t required = w8a8_backward_buffer_size(world, experts, max_tokens, topk, hidden);
@@ -201,13 +205,17 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
-    torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, torch::Tensor scales, torch::Tensor maps,
-    torch::Tensor offsets, const std::vector<torch::Tensor>& compressed, const std::vector<torch::Tensor>& weight_pairs,
-    double limit, bool capture_timer, const StreamAllocations& inputs)
+    torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
+    torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
+    const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
+    const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
+    const std::vector<torch::Tensor>& token_pair)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
-    const int64_t n = dy.size(0), r = dispatch.size(0);
+    const int64_t n = dy.size(0), r = maps.size(0);
+    const bool raw = dispatch.scalar_type() == torch::kBFloat16;
+    const bool recompute = compressed.empty();
     TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min(experts_, topk_) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 backward shape or activation limit");
@@ -223,12 +231,33 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
     check(dy, {n, h}, torch::kBFloat16, "dY");
     check(packed_p, {r}, p_type, "packed route weights");
-    check(dispatch, {r, h}, fp8, "dispatched X");
-    check(scales, {r, h / 32}, e8m0, "dispatched X scales");
-    check(maps, {r, 3}, torch::kInt32, "route metadata");
+    TORCH_CHECK(token_pair.empty() || token_pair.size() == 2, "W8A8 token-axis X needs data and scales");
+    TORCH_CHECK(!source_replay || (raw && token_pair.empty()), "Native redispatch requires source BF16 X");
+    if (!token_pair.empty()) {
+        const int64_t len = token_pair[0].numel();
+        TORCH_CHECK(len % (64 * h) == 0 && len >= r * h && len <= AlignUp(r + 63 * e, int64_t{64}) * h,
+                    "Invalid expert-padded token-axis X length");
+        check(token_pair[0], {len}, fp8, "token-axis X");
+        check(token_pair[1], {len / 32}, e8m0, "token-axis X scales");
+    }
+    if (source_replay) {
+        check(dispatch, {n, h}, torch::kBFloat16, "source X");
+        TORCH_CHECK(PeerLayout(world_, max_tokens_, h, k, e, 1, true).total <= uint64_t(window_bytes_),
+                    "W8A8 backward window is too small for native redispatch");
+    } else if (raw) {
+        TORCH_CHECK(!scales && token_pair.empty(), "Canonical BF16 X supplies both quantization directions");
+        check(dispatch, {r, h}, torch::kBFloat16, "canonical BF16 X");
+    } else if (scales) {
+        check(dispatch, {r, h}, fp8, "dispatched X");
+        check(*scales, {r, h / 32}, e8m0, "dispatched X scales");
+    } else {
+        TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
+    }
+    const auto mapStride = maps.size(1);
+    TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
+    check(maps, {r, mapStride}, torch::kInt32, "route metadata");
     check(offsets, {e + 1}, torch::kInt32, "expert offsets");
 
-    const bool recompute = compressed.empty();
     TORCH_CHECK(weight_pairs.size() == (recompute ? 6 : 4), "Wrong weight directions for W8A8 backward");
     check(weight_pairs[0], {e, h, 2 * f}, fp8, "W1 dgrad");
     check(weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
@@ -265,6 +294,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto dw1 = torch::empty({e, 2 * f, h}, dy.options());
     auto dw2 = torch::empty({e, h, f}, dy.options());
     TrainParams a{};
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
+    a.shared = local.args;
     a.rank = rank_;
     a.world = world_;
     a.tokens = n;
@@ -274,6 +305,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.topk = k;
     a.experts = e;
     a.capacity = r;
+    a.mapStride = mapStride;
     a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
     a.generation = ++generation_;
     a.limit = static_cast<float>(limit);
@@ -284,8 +316,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.peers = address(peers_);
     a.x = inputAddress(dy);
     a.packedP = inputAddress(packed_p);
-    a.xq = inputAddress(dispatch);
-    a.sx = inputAddress(scales);
+    if (raw) {
+        if (source_replay) a.replaySourceX = inputAddress(dispatch);
+        a.replayRows = source_replay ? scratch({r, h}, torch::kBFloat16) : inputAddress(dispatch);
+        if (recompute) {
+            a.xq = scratch({r, h}, fp8);
+            a.sx = scratch({r, h / 32}, e8m0);
+        }
+    } else if (scales) {
+        a.xq = inputAddress(dispatch);
+        a.sx = inputAddress(*scales);
+    }
     a.maps = inputAddress(maps);
     a.offsets = inputAddress(offsets);
     a.w1b = inputAddress(weight_pairs[0]);
@@ -323,8 +364,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.dzq = scratch({r, 2 * f}, torch::kUInt8);
     a.sz = scratch({r, 2 * f / 32}, torch::kUInt8);
     const int64_t padded = AlignUp(r + e * 63, int64_t{64});
-    a.xt = scratch({padded * h}, torch::kUInt8);
-    a.sxt = scratch({padded * h / 32}, torch::kUInt8);
+    a.tokenXProvided = !token_pair.empty();
+    a.xt = a.tokenXProvided ? inputAddress(token_pair[0]) : scratch({padded * h}, torch::kUInt8);
+    a.sxt = a.tokenXProvided ? inputAddress(token_pair[1]) : scratch({padded * h / 32}, torch::kUInt8);
     a.dt = scratch({padded * h}, torch::kUInt8);
     a.sdt = scratch({padded * h / 32}, torch::kUInt8);
     a.zt = scratch({padded * 2 * f}, torch::kUInt8);
@@ -332,7 +374,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.bt = scratch({padded * f}, torch::kUInt8);
     a.sbt = scratch({padded * f / 32}, torch::kUInt8);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
-    const int64_t flags = e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes);
+    const int64_t flags =
+        e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (a.shared.w1 ? 3 * platform_.aic : 0);
     a.pipeline = scratch({flags * 16}, torch::kInt32);
     auto timer = capture_timer
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute)
