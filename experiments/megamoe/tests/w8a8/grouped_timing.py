@@ -65,6 +65,25 @@ class BranchTimers:
             value.register_hook(finish)
 
 
+@contextmanager
+def aligned_native_launches(op, report_group):
+    """Release native launches after every rank completes its framework prerequisites."""
+
+    def aligned(method):
+        def launch(*args, **kwargs):
+            torch.npu.synchronize()
+            dist.barrier(group=report_group)
+            return method(*args, **kwargs)
+
+        return launch
+
+    with ExitStack() as stack:
+        for plan, method in ((op._plan, "training_forward"), (op._w8a8_backward_plan, "backward")):
+            cls = type(plan)
+            stack.enter_context(patch.object(cls, method, aligned(getattr(cls, method))))
+        yield
+
+
 def grouped_samples(args, report, forward, backward, weights, branch, report_group, kernel_samples, op):
     from deep_ep_experimental.megamoe import _w8a8
     from experiments.megamoe.tests.w8a8 import training_reference
@@ -197,15 +216,22 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
             }
             report["event_ms"] = dict(samples)
-            report["kernel_ms"] = kernel_samples(
-                group, args.warmup, args.loops, args.output / f"rank_{report['rank']}_profiler.json", args.microbatches
-            )
+            with aligned_native_launches(op, report_group):
+                report["kernel_ms"] = kernel_samples(
+                    group,
+                    args.warmup,
+                    args.loops,
+                    args.output / f"rank_{report['rank']}_profiler.json",
+                    args.microbatches,
+                )
+            report["kernel_alignment"] = "native_launch_after_rank_barrier"
 
         if args.timer:
             from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
-            plain = group(check=True)
-            capture = TimerCapture(op)
-            timed = group(capture=capture, check=True)
+            with aligned_native_launches(op, report_group):
+                plain = group(check=True)
+                capture = TimerCapture(op)
+                timed = group(capture=capture, check=True)
             capture.export(args.output / "timer")
             report["timer_exact"] = plain == timed

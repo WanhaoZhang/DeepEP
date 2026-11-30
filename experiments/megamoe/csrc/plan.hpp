@@ -80,7 +80,8 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 class W8A8BackwardPlan {
 public:
     W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn, int64_t topk,
-                     int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts);
+                     int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts,
+                     int64_t ranks_per_node = 0);
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
@@ -93,6 +94,7 @@ private:
     PlatformInfo platform_;
     uint32_t rank_;
     uint32_t world_;
+    uint32_t ranks_per_node_;
     uint32_t max_tokens_;
     uint32_t hidden_;
     uint32_t ffn_;

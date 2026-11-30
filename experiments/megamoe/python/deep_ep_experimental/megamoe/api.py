@@ -40,10 +40,20 @@ class _MegaRuntime(Runtime):
     _megamoe = True
 
     def __init__(
-        self, group, capacity, timeout=120, *, bf16=False, w8a8_training=False, debug_collectives=False, **kwargs
+        self,
+        group,
+        capacity,
+        timeout=120,
+        *,
+        bf16=False,
+        w8a8_training=False,
+        urma_dy=False,
+        debug_collectives=False,
+        **kwargs,
     ):
         self._megamoe = not bf16
         self._megamoe_train = bf16
+        self._megamoe_urma_dy = urma_dy
         self._use_caller_stream = bf16 or w8a8_training
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
@@ -250,7 +260,13 @@ class SymmBuffer:
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
         self._runtime = _MegaRuntime(
-            group, capacity, timeout, bf16=bf16, w8a8_training=w8a8_training, debug_collectives=debug_collectives
+            group,
+            capacity,
+            timeout,
+            bf16=bf16,
+            w8a8_training=w8a8_training,
+            urma_dy=need_grad and (getattr(ext, "urma_dy", False) or getattr(ext, "urma_combine", False)),
+            debug_collectives=debug_collectives,
         )
         if bf16:
             self._runtime.barrier()
@@ -337,6 +353,7 @@ class SymmBuffer:
                     runtime.world_size,
                     value,
                     ext.ffts_config(),
+                    self.ranks_per_node,
                 )
             except (ValueError, RuntimeError) as failure:
                 error = str(failure)

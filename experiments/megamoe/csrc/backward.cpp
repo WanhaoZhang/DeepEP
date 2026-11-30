@@ -178,10 +178,11 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
 
 W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn,
                                    int64_t topk, int64_t experts, int64_t world, const torch::Tensor& like,
-                                   uint64_t ffts)
+                                   uint64_t ffts, int64_t ranks_per_node)
     : platform_(GetPlatformInfo()),
       rank_(aclshmem_my_pe()),
       world_(world),
+      ranks_per_node_(ranks_per_node),
       max_tokens_(max_tokens),
       hidden_(hidden),
       ffn_(ffn),
@@ -191,6 +192,8 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
       ffts_(ffts)
 {
     const int64_t required = w8a8_backward_buffer_size(world, experts, max_tokens, topk, hidden);
+    TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
+                "W8A8BackwardPlan ranks_per_node must divide EP");
     TORCH_CHECK(rank_ < world_ && address && bytes >= required && ffn >= 256 && ffn <= 4096 && ffn % 128 == 0,
                 "Invalid W8A8 backward plan");
     CheckTensor(like, 2, "W8A8 input");
@@ -298,6 +301,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.shared = local.args;
     a.rank = rank_;
     a.world = world_;
+    a.ranksPerNode = ranks_per_node_;
     a.tokens = n;
     a.maxTokens = max_tokens_;
     a.hidden = h;

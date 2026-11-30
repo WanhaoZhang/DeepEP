@@ -39,10 +39,10 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, bool megamoe_urma_dy)
 {
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
-        throw std::invalid_argument("Training requires a dedicated MTE Session");
+        throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");
@@ -92,7 +92,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     // MPI_Init/Finalize when the application has not initialized MPI itself.
     attr.comm_args = mpi ? nullptr : &uid;
     attr.option_attr.data_op_engine_type =
-        udma ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA) : ACLSHMEM_DATA_OP_MTE;
+        (udma || megamoe_urma_dy) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
+                                  : ACLSHMEM_DATA_OP_MTE;
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
@@ -108,12 +109,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_urma_dy;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
     bool runtime_started = false;
     try {
+        if (megamoe_urma_dy) {
+            // Each Dispatch producer owns its QP across all peers, including shared Clos queues.
+            attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 32), "aclshmemx_set_qp_num");
+        }
         if (udma && first) {
             // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
             // Serialized operators reuse the bank, not concurrent SQ writers.

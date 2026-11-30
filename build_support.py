@@ -383,6 +383,9 @@ def build_configuration(environment=None):
 
         result["CATLASS_ROOT"] = str(catlass.resolve())
         result["megamoe"].update(torch=torch.__version__, torch_npu=torch_npu.__version__, catlass=revision)
+        result["megamoe"]["urma"] = {
+            stage: enabled(f"DEEPEP_MEGAMOE_URMA_{stage}", env) for stage in ("DY", "COMBINE", "DX")
+        }
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -560,6 +563,8 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]
+        for stage, active in megamoe.get("urma", {}).items():
+            arguments.append(f"-DDEEPEP_MEGAMOE_URMA_{stage}={'ON' if active else 'OFF'}")
         if ep_gmm_fused:
             arguments.extend(
                 [

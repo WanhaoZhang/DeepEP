@@ -76,7 +76,7 @@ __aicore__ inline void FusedTrain::PrepareWavePlans()
         const uint32_t m = Rows(e);
         if (!m) continue;
         const WavePlan geometry(m, a.ffn, GetBlockNum(), 0, 0);
-        const uint32_t chunk = geometry.SelectChunkTiles(ExpertPeerEnds{*this, e}, a.world, 1, 0);
+        const uint32_t chunk = geometry.SelectChunkTiles(ExpertPeerEnds{*this, e}, a.world, 1, 0, a.ranksPerNode);
         const uint32_t selfBegin = SourceRow(e, a.rank);
         WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(FlagAddress(DISPATCH_EXPERT_DONE, e, 0)),
                             (uint64_t(selfBegin) << 32) | chunk);
@@ -225,6 +225,17 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         cubeGemm->Run(MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
                       job);
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+        if (backward && GetBlockNum() <= 32U) {
+            SetFlag<HardEvent::FIX_S>(7);
+            WaitFlag<HardEvent::FIX_S>(7);
+            // The second word in each zeroed M-block cache line counts completed dX columns.
+            const uint32_t tile = scheduler.GetBlockCoord(job).m();
+            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, tile));
+            AscendC::AtomicAdd(counters + 1, int32_t(1));
+            continue;
+        }
+#endif
         PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
     }
 }
@@ -232,6 +243,33 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
 __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& expert, uint32_t& sequence, bool wait)
 {
     const uint32_t worker = VCore() / 2;
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+    if (GetBlockNum() <= 32U) {
+        while (expert < a.experts) {
+            const uint32_t row = sequence * 256, m = Rows(expert);
+            if (row >= m) {
+                ++expert;
+                sequence = 0;
+                continue;
+            }
+            const uint32_t rows = m - row < 256 ? m - row : 256;
+            const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+            if (band.count) {
+                auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, sequence));
+                const int32_t columns = (a.hidden + 255) / 256;
+                while (ReadGmByPassDCache(counters + 1) < columns) {
+                    if (!wait) return false;
+                }
+                MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + band.start,
+                                                    band.count);
+                SendDxRows(Begin(expert) + row + band.start, band.count);
+            }
+            ++sequence;
+            return true;
+        }
+        return false;
+    }
+#endif
     while (expert < a.experts) {
         Scheduler scheduler(Catlass::GemmCoord{Rows(expert), a.hidden, 2 * a.ffn}, Catlass::MatrixCoord{256U, 256U});
         const uint32_t job = worker + sequence * GetBlockNum();
@@ -421,9 +459,6 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 }
             }
             PrepareXExpert(e, false);
-            // Try one completed dX tile before taking on the next expert.
-            // The blocking tail resumes at the same cursor.
-            SendNextDxTile(combineExpert, combineSequence, false);
         } else {
             if (replayPerExpert) {
                 if (m) {
@@ -435,6 +470,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             }
             PrepareDExpert(e);
         }
+        // Try one ready unit between experts; the blocking tail resumes at the same cursor.
+        if (OwnsDxCombine()) SendNextDxTile(combineExpert, combineSequence, false);
     }
 }
 
@@ -667,7 +704,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (shared && a.replayRows && !overlapRoutedDhp) WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp);
-        if (VCore() % 2 == 0) {
+        if (OwnsDxCombine()) {
             while (SendNextDxTile(combineExpert, combineSequence, true)) {
             }
         }
@@ -675,10 +712,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // publication proves every dHp tile is available for the existing
         // reduction, while a different lane can still be sending dX.
         const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
-        if (!splitDxAndDp || VCore() % 2 == 1) {
+        if (!splitDxAndDp || !OwnsDxCombine()) {
             WaitWorkers(DZ_DONE, a.experts - 1, VCores());
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
-            // AIV0 drains dX while AIV1 reduces and returns complete dP rows.
+            // The other AIV can reduce and return dP while the sending lane drains dX.
             ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores());
         }
 

@@ -70,6 +70,7 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
+    _megamoe_urma_dy = False
     _use_caller_stream = False
 
     def __init__(
@@ -144,6 +145,8 @@ class Runtime:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
             if self._megamoe_train:
                 factory = partial(factory, bf16=True)
+            if self._megamoe_urma_dy:
+                factory = partial(factory, urma_dy=True)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -200,6 +203,7 @@ class Runtime:
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
+                    + 64 * int(self._megamoe_urma_dy)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

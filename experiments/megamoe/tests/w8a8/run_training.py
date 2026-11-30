@@ -119,7 +119,7 @@ def main():
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
-    from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, grouped_samples
+    from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches, grouped_samples
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -383,9 +383,11 @@ def main():
                 k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
             }
             report["event_ms"] = samples
-            report["kernel_ms"] = kernel_samples(
-                step, args.warmup, args.loops, args.output / f"rank_{rank}_profiler.json"
-            )
+            with aligned_native_launches(op, report_group):
+                report["kernel_ms"] = kernel_samples(
+                    step, args.warmup, args.loops, args.output / f"rank_{rank}_profiler.json"
+                )
+            report["kernel_alignment"] = "native_launch_after_rank_barrier"
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) for r in reports)

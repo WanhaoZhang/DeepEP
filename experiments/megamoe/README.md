@@ -119,7 +119,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - 前向融合后，框架可在调用前设置 `sym_buffer.shared_backward`。回调接收本地 X、两份共享权重、保存的 Gate/Up（重算时为 `None`）、dY 和裁剪上限，返回等待函数。等待函数返回共享 dX、dW1、dW2。反向先发起共享回调，框架可将共享计算与 X 重传重叠。算子在启动路由反向 kernel 前调用等待函数，路由 kernel 结束后合并两支 dX。未设置回调时，共享梯度在反向 kernel 内计算。每次前向分别记录其共享回调和路由重传回调。
 - `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向从 BF16 W1、W2 量化出转置方向的权重，分别用于 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。
 
-多机训练时，若 EP rank 按节点连续编号，每台机器在该 EP 组内有相同数量的 rank，构造 `SymmBuffer` 时将 `ranks_per_node` 设为这个数量。例如两机各 8 个 EP rank 时传 8，前向 Dispatch 会交错访问两台机器的源 rank。其他分组布局沿用默认值 0。
+多机训练时，若 EP rank 按节点连续编号，每台机器在该 EP 组内有相同数量的 rank，构造 `SymmBuffer` 时将 `ranks_per_node` 设为这个数量。例如两机各 8 个 EP rank 时传 8，前向 Dispatch 和反向 Wave 会按节点交错访问源 rank。其他分组布局沿用默认值 0。
 
 W8A8 训练的权重量化、前向和反向均在调用方当前 NPU 流上执行。同一 buffer 切换调用流时，新流等待上一条流已提交的工作。MXFP8 反向复用解码后的 Gate/Up；开启裁剪时，梯度沿用前向保存的裁剪掩码。
 
@@ -236,6 +236,14 @@ python -m pip show ascend-deepep
 ```
 
 `build.sh` 默认开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_TIMER`，自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器，`DEEPEP_MEGAMOE_TIMER=OFF` 可关闭设备打点。已激活 Conda 时，脚本优先使用该环境的运行库。
+
+BF16 和 W8A8 训练可在构建前独立设置以下环境变量，默认均为 `OFF`。
+
+| 环境变量 | 设为 `ON` 的作用 |
+|---|---|
+| `DEEPEP_MEGAMOE_URMA_DY` | 反向 Dispatch 用 UDMA GET 读取远端 dY 行。 |
+| `DEEPEP_MEGAMOE_URMA_COMBINE` | 前向 Combine 用 UDMA PUT 将远端 token 行写回源卡。 |
+| `DEEPEP_MEGAMOE_URMA_DX` | 反向 Combine 用 UDMA PUT 回传已写入 GM 的 dX。BF16 的 GMM1 重算路径沿用 MTE。 |
 
 已有 SDK 可通过 `SHMEM_ROOT`、`CATLASS_ROOT` 指定。仓内子模块须与[依赖锁文件](../../dependencies.lock.json)一致，且工作区干净。需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。wheel 位于 `dist/build-*/`，运行前按脚本输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 
@@ -385,7 +393,7 @@ torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_trai
 
 `--save-gmm1-output none` 验证 GMM1 重算；`--no-save-dispatched-x` 使用算子重传，叠加 `--framework-rebuild` 使用框架重建。保存 Dispatch 时，`--dispatched-x-save-type bf16|mxfp8` 选择专家端保存的格式。NPU 路由激活精度对照使用 `cann_ops_nn.clipped_swiglu`。`report.json` 保留各 rank 的逐 bit 结果、原始耗时和汇总。
 
-W8A8 可用 `--microbatches 3` 连做三次前向，再逆序做三次反向。每次等最慢 rank 完成，相邻同向调用间隔 2 ms，前后向切换间隔 10 ms。报告单列权重量化、原生调用 Event、融合 kernel 和包含框架共享专家及重传的完整调用。人工间隔在 Event 之外，权重按本次固定输入预量化。 加 `--timer` 时，复用相同的权重和调用间隔，采最后一次前向及其对应的第一次反向；默认每组三个 microbatch。
+W8A8 可用 `--microbatches 3` 连做三次前向，再逆序做三次反向。每次等最慢 rank 完成，相邻同向调用间隔 2 ms，前后向切换间隔 10 ms。报告单列权重量化、原生调用 Event、融合 kernel 和包含框架共享专家及重传的完整调用。人工间隔在 Event 之外，权重按本次固定输入预量化。独立采样单 kernel 时，各 rank 完成本地准备工作，在原生前、反向调用前集合，按每轮最慢 rank 汇总。完整 Event 沿用框架实际执行顺序。加 `--timer` 时，复用相同的权重和调用间隔，采最后一次前向及其对应的第一次反向，默认每组三个 microbatch。
 
 Ascend950 设备验证按配置分别记录：
 

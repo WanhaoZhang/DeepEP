@@ -47,6 +47,9 @@
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+#include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#endif
 #include "common/mega_moe_bf16_peer_row_view.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16_backward.hpp"
@@ -425,6 +428,27 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     const uint32_t ringBytes = 2U * cols * sizeof(QuantOutType);
     auto slots = StageUb(ringBytes);
     LocalTensor<int32_t> indices{TPosition::VECIN, BW_STAGE_BASE_BYTES + ringBytes, Bf16Route::kIndexBatch};
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+    if (source != rankId_ && blockNum_ <= 32) {
+        // The remote path borrows the two MTE slots only after any prior local transfer has drained.
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        LocalTensor<uint8_t> scratch{TPosition::VECIN, BW_STAGE_BASE_BYTES, 8 * 64};
+        LocalTensor<int32_t> routeBatch{TPosition::VECIN, BW_STAGE_BASE_BYTES + 8 * 64, Bf16Route::kIndexBatch};
+        auto* symmetric = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, peer.payloadOffset);
+        Bf16Route::ForEachSourceBatch(routeIds, routeBatch, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            MegaMoeUrma::GetIndexedRows<8>(
+                reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ QuantOutType*>(dst.GetPhyAddr())) +
+                    uint64_t(first) * k_ * sizeof(QuantOutType),
+                reinterpret_cast<__gm__ uint8_t*>(symmetric), count, k_ * sizeof(QuantOutType), source, blockIdx_,
+                reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr()), EVENT_ID3,
+                [&](uint32_t row) __aicore__ -> uint32_t { return uint32_t(routeBatch.GetValue(row)) / topK_; });
+        });
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        return;
+    }
+#endif
     Bf16Route::ForEachSourceToken(routeIds, indices, rows, topK_, [&](uint32_t row, uint32_t token) __aicore__ {
         for (uint32_t col = 0; col < k_; col += cols) {
             const uint32_t count = k_ - col < cols ? k_ - col : cols;

@@ -4,6 +4,34 @@
 // packedY retains all tiles until the invocation's communication drain.
 #pragma once
 
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+__aicore__ inline void FusedTrain::SendDxRows(uint32_t start, uint32_t rows)
+{
+    const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
+    const auto dst = Peer(a.rank, peer.result);
+    const auto src = Addr(a.packedY + uint64_t(start) * rowBytes);
+    LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
+    auto record = [&](uint32_t row, uint32_t field)
+                      __aicore__ { return uint32_t(I32(a.maps, uint64_t(start + row) * a.mapStride + field)); };
+    const auto slot = [&](uint32_t row) __aicore__ { return uint64_t(record(row, 1)) * a.topk + record(row, 2); };
+    for (uint32_t first = 0; first < rows;) {
+        const uint32_t target = record(first, 0);
+        uint32_t end = first + 1;
+        while (end < rows && record(end, 0) == target) ++end;
+        if (target == a.rank) {
+            for (uint32_t i = first; i < end; ++i)
+                Copy(reinterpret_cast<uint64_t>(dst) + slot(i) * rowBytes,
+                     reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
+        } else {
+            MegaMoeUrma::PutIndexedRows(dst, src + uint64_t(first) * rowBytes, end - first, rowBytes, target,
+                                        VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
+                                        [&](uint32_t i) __aicore__ { return slot(first + i); });
+        }
+        first = end;
+    }
+}
+#endif
+
 __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols)
 {
     if (rows == 0 || cols == 0) return;

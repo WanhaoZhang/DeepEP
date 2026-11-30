@@ -25,6 +25,9 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "bf16",
         "bf16-debug-mismatch",
         "w8a8-training",
+        "w8a8-urma",
+        "bf16-urma",
+        "urma-mismatch",
     ],
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
@@ -33,8 +36,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
     created = []
 
-    def create(*args, bf16=False):
-        created.append((*args, bf16))
+    def create(*args, bf16=False, urma_dy=False):
+        created.append((*args, bf16, urma_dy))
         return SimpleNamespace(close=lambda: None)
 
     def core_runtime(*args):
@@ -69,6 +72,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
             peer[6] = 0
         elif case == "bf16-debug-mismatch":
             peer[-1] ^= 16  # Peer enabled debug_collectives.
+        elif case == "urma-mismatch":
+            peer[-1] ^= 64
         elif case == "engine":
             peer[7] = 1
         return [local, peer]
@@ -96,19 +101,22 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "device": "distinct local NPU",
         "engine": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
+        "urma-mismatch": "runtime engines",
     }
-    bf16 = case in ("bf16", "bf16-debug-mismatch")
+    bf16 = case in ("bf16", "bf16-urma", "bf16-debug-mismatch")
+    w8a8 = case in ("w8a8-training", "w8a8-urma")
+    urma = case in ("w8a8-urma", "bf16-urma")
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
             _MegaRuntime(group, 2 << 20, bf16=bf16)
         assert not created
     else:
-        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16, w8a8_training=case == "w8a8-training")
+        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16, w8a8_training=w8a8, urma_dy=urma)
         try:
             assert len(created) == 1
             assert created[0][:3] == (0, 2, 2 << 20)
-            assert created[0][-1] is bf16
-            assert (runtime.stream is caller) == (bf16 or case == "w8a8-training")
+            assert created[0][-2:] == (bf16, urma)
+            assert (runtime.stream is caller) == (bf16 or w8a8)
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):
                     _MegaRuntime(group, 2 << 20, bf16=True)

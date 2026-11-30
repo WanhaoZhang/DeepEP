@@ -16,6 +16,9 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_combine_send.hpp"
+#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+#include "../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 #include "tla/layout.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16.hpp"
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
@@ -1109,6 +1112,17 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
             input.SetGlobalBuffer(sliceOutput + (packedRow - slice.packed) * k_);
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t returnOffset = params_.peermemInfo.ptrD - params_.peermemInfo.ptrBase;
+#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+            if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_ && blockNum_ <= 32U) {
+                const auto dst = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, returnOffset);
+                const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
+                MegaMoeUrma::PutSpan(dst + remoteRow * rowBytes,
+                                     reinterpret_cast<GM_ADDR>(sliceOutput + (packedRow - slice.packed) * k_),
+                                     rows * rowBytes, source, blockIdx_);
+                PollDownCompletion();
+                return;
+            }
+#endif
             output.SetGlobalBuffer(
                 reinterpret_cast<__gm__ bfloat16_t*>(GetRankWinAddrWithOffset(bf16WinRankAddr, source, returnOffset)) +
                 remoteRow * k_);

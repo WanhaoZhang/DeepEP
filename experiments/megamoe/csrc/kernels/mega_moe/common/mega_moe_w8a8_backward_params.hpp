@@ -17,7 +17,8 @@ struct TrainParams {
     uint64_t bq, sb, packedY, dq, sd, db, dz, hp, dzq, sz, replayRows, deff;
     uint64_t dpOutput, dw1, dw2;
     uint64_t xt, sxt, dt, sdt, zt, szt, bt, sbt;
-    uint32_t mapStride, reserved;  // Number of int32 fields in each saved route record.
+    uint32_t mapStride;  // Number of int32 fields in each saved route record.
+    uint32_t ranksPerNode;
     uint64_t routingScratch;
     uint64_t pipeline;
     MegaMoeImpl::SharedBF16Args shared;

@@ -14,6 +14,12 @@
 #include "epilogue/topk_grad_reduce.hpp"
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+#include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#endif
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+#include "../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "timer/ascend_timer_device.hpp"
 
@@ -106,6 +112,14 @@ private:
     {
         return GetBlockNum() * 2;
     }
+    __aicore__ inline bool OwnsDxCombine() const
+    {
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+        // The dY GET and dX PUT for a QP must have the same AIV producer.
+        if (GetBlockNum() <= 32U) return VCore() % 2 == 1;
+#endif
+        return VCore() % 2 == 0;
+    }
     __aicore__ inline GM_ADDR Addr(uint64_t p) const
     {
         return reinterpret_cast<GM_ADDR>(p);
@@ -182,6 +196,9 @@ private:
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
                                         uint32_t cols);
     __aicore__ inline void SendTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
+#ifdef DEEPEP_MEGAMOE_URMA_DX
+    __aicore__ inline void SendDxRows(uint32_t start, uint32_t rows);
+#endif
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
     __aicore__ inline uint32_t RowFlagCount() const

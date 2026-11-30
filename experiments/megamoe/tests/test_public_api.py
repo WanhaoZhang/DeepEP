@@ -11,6 +11,23 @@ from api_test_support import Tensor, quantized_backend as quantized_backend, wei
 from deep_ep_experimental.megamoe.validation import collective_check
 
 
+@pytest.mark.parametrize("ranks_per_node", [0, 1, 2])
+def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.W8A8BackwardPlan = Mock()
+    group = backend.buffer.group
+    buffer = api.SymmBuffer(
+        group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True, ranks_per_node=ranks_per_node
+    )
+    try:
+        buffer._runtime.world_size = group.size()
+        buffer._prepare_w8a8_backward(buffer.x)
+        assert backend.ext.W8A8BackwardPlan.call_args.args[-1] == ranks_per_node
+    finally:
+        buffer.destroy()
+
+
 def test_output_and_stats_aliases_rejected_before_launch(backend):
     b = backend.buffer
     y = Tensor(np.zeros((17, 1024)), "bfloat16")

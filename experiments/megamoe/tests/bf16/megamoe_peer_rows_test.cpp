@@ -41,8 +41,9 @@ static void CheckBackwardWaveRows()
         assert(row >= i * 765 && row + firstWave.tileM <= peerEnds[i]);
     }
     std::mt19937 rng(20261120);
-    for (uint32_t ep : {8U, 16U, 32U, 128U}) {
+    for (uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
         for (uint32_t scenario = 0; scenario < 10; ++scenario) {
+            const uint32_t ranksPerNode = scenario % 2 == 0 ? 8U : 0U;
             std::vector<uint32_t> prefix(ep * experts);
             std::vector<std::vector<Row>> expected(experts);
             for (uint32_t peer = 0; peer < ep; ++peer) {
@@ -69,14 +70,14 @@ static void CheckBackwardWaveRows()
                     uint32_t n = ep == 16 ? 2304 : 3072, cols = (n + 255) / 256;
                     const uint32_t sourceBegin = rank ? prefix[(rank - 1) * experts + e] : 0;
                     const MegaMoeImpl::StagedBackwardWavePlan<TileM> geometry(m, n, cores, sourceBegin, previous);
-                    const uint32_t chunk = geometry.SelectChunkTiles(Prefix{prefix}, ep, experts, e);
+                    const uint32_t chunk = geometry.SelectChunkTiles(Prefix{prefix}, ep, experts, e, ranksPerNode);
                     if (m < expected[e].size()) {
                         auto admitted = prefix;
                         for (uint32_t peer = 0; peer < ep; ++peer) {
                             auto& end = admitted[peer * experts + e];
                             end = std::min(end, m);
                         }
-                        assert(chunk == geometry.SelectChunkTiles(Prefix{admitted}, ep, experts, e));
+                        assert(chunk == geometry.SelectChunkTiles(Prefix{admitted}, ep, experts, e, ranksPerNode));
                     }
                     const MegaMoeImpl::StagedBackwardWavePlan<TileM> plan(m, n, cores, sourceBegin, previous, chunk);
                     std::vector<unsigned> tileVisits(plan.tiles);

@@ -31,6 +31,9 @@
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
+#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+#include "../../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 
 namespace MegaMoeImpl {
 
@@ -451,6 +454,47 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
     uint64_t gmRemoteBaseOffset =
         static_cast<uint64_t>(params.peermemInfo.combineSendPtr - params.peermemInfo.rankSyncInWorldPtr);
     uint32_t rowBufferCount = bufferConfig.rowBufferCount;
+#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+    if constexpr (CombineMode == COMBINE_NO_QUANT) {
+        // AIV1 owns the block's QP. The second sender in the all-AIV tail keeps the row ring.
+        if (params.workspaceInfo.savedRoutesPtr && GetSubBlockIdx() == 1U && GetBlockNum() <= 32U) {
+            const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
+            const uint32_t rowBytes = bufferConfig.rowBytes;
+            auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
+            for (uint32_t i = 0; i < tokenCount;) {
+                const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
+                if (route.dstRankId == common.rankId) {
+                    const uint32_t slot = rowSequence % rowBufferCount;
+                    auto record = records[i * META_INFO_SIZE];
+                    if (rowSequence >= rowBufferCount)
+                        SendWaveCombineToken<CombineMode, true>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                gmRemoteBaseOffset, tokenStart + i, record, slot);
+                    else
+                        SendWaveCombineToken<CombineMode, false>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                 gmRemoteBaseOffset, tokenStart + i, record, slot);
+                    ++rowSequence;
+                    ++i;
+                    continue;
+                }
+                uint32_t end = i + 1;
+                while (end < tokenCount &&
+                       CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
+                    ++end;
+                // The WQE staging buffer borrows the first 512 bytes of the drained row ring.
+                DrainCombineRowBuffers(rowSequence, rowBufferCount);
+                MegaMoeUrma::PutIndexedRows(dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
+                                            route.dstRankId, GetBlockIdx() / GetTaskRation(),
+                                            reinterpret_cast<__ubuf__ uint8_t*>(scratch.rowBufferTensor.GetPhyAddr()),
+                                            EVENT_ID3, [&](uint32_t j) __aicore__ {
+                                                return CombineImpl::GetCombineDstRowIndex(
+                                                    CombineImpl::LoadCombineTokenRoute(records, i + j), params);
+                                            });
+                i = end;
+            }
+            return;
+        }
+    }
+#endif
     uint32_t tokenIdxInSlice = 0U;
     uint32_t firstUseCount = rowSequence < rowBufferCount ? rowBufferCount - rowSequence : 0U;
     firstUseCount = firstUseCount < tokenCount ? firstUseCount : tokenCount;

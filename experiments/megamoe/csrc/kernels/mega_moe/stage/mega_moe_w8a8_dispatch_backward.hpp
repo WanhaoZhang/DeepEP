@@ -37,6 +37,26 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     DataCopyExtParams{1, count * a.mapStride * 4U, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+        const bool useUrma = remote && GetBlockNum() <= 32;
+        if (useUrma) {
+            // Scratch sits between the row map and the second quantization input slot.
+            LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
+            for (uint32_t row = 0; row < count;) {
+                const uint32_t source = maps.GetValue(row * a.mapStride);
+                uint32_t end = row + 1;
+                while (end < count && uint32_t(maps.GetValue(end * a.mapStride)) == source) ++end;
+                if (source != a.rank) {
+                    MegaMoeUrma::GetIndexedRows<8>(
+                        Addr(raw + uint64_t(mapBegin + row) * a.hidden * 2), Peer(a.rank, peer.xq), end - row,
+                        a.hidden * 2, source, VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
+                        EVENT_ID3,
+                        [&](uint32_t i) __aicore__ -> uint32_t { return maps.GetValue((row + i) * a.mapStride + 1); });
+                }
+                row = end;
+            }
+        }
+#endif
         // Feature groups are contiguous within each route. Quantize the
         // same UB rows that are written to raw dY, including a short last batch.
         if (a.hidden % 256 == 0 && a.hidden <= 32768) {
@@ -58,6 +78,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     }
                     GlobalTensor<bfloat16_t> src;
                     src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(remoteBase) + uint64_t(token) * a.hidden);
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+                    if (useUrma && source != a.rank)
+                        src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(raw) +
+                                            uint64_t(mapBegin + row + r) * a.hidden);
+#endif
                     src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                     DataCopyPad(input[r * a.hidden], src, DataCopyExtParams{1, a.hidden * 2, 0, 0, 0},
                                 DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
@@ -105,8 +130,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             }
             for (uint32_t col = 0; col < a.hidden * 2; col += 16384) {
                 const uint32_t size = a.hidden * 2 - col < 16384 ? a.hidden * 2 - col : 16384;
-                const uint64_t src = remoteBase + uint64_t(token) * a.hidden * 2 + col;
                 const uint64_t dst = raw + uint64_t(mapBegin + row) * a.hidden * 2 + col;
+#ifdef DEEPEP_MEGAMOE_URMA_DY
+                if (useUrma && source != a.rank) continue;
+#endif
+                const uint64_t src = remoteBase + uint64_t(token) * a.hidden * 2 + col;
                 const uint32_t slot = ping++ % 2;
                 const auto id = slot ? EVENT_ID1 : EVENT_ID0;
                 LocalTensor<uint8_t> buffer{TPosition::VECIN, slot * 32768, 16384};
