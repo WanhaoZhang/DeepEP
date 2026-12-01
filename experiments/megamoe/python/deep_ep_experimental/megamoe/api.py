@@ -534,7 +534,7 @@ class SymmBuffer:
     def destroy(self):
         with self._lock:
             self._runtime.close()
-            if self._balance is not None:
+            if getattr(self, "_balance", None) is not None:
                 self._balance.close()
                 self._balance = self.last_plan = None
             self._plan = self._plan_bs = self._plan_key = None

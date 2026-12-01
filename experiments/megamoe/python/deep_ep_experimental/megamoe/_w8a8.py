@@ -248,11 +248,12 @@ def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recomp
 
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement, sequence):
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0):
         ctx.placement, ctx.sequence = placement, sequence
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
-        if not owner.save_dispatched_x and owner.dispatch_rebuilder_factory is not None:
-            ctx.rebuild_dispatch = owner.dispatch_rebuilder_factory(ids, w1.shape[0] * (2 if placement and not placement.is_identity else 1))
+        factory = getattr(owner, "dispatch_rebuilder_factory", None)
+        if not owner.save_dispatched_x and factory is not None:
+            ctx.rebuild_dispatch = factory(ids, w1.shape[0] * (2 if placement and not placement.is_identity else 1))
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
         ctx.capture = capture
@@ -268,7 +269,8 @@ class W8A8Function(torch.autograd.Function):
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
-            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared, placement
+            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
+            *((placement,) if placement is not None else ())
         )
         if finish_forward is not None:
             sy, shared_z = finish_forward()

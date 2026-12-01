@@ -336,17 +336,15 @@ def main():
             return result
 
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
-        if precision:
-            values = step(with_counts=True)
+        def check_microbatch(values, placement, check):
             ref_inputs, expert_start = inputs, rank * args.expert_per_rank
-            placement = op.last_plan if args.flexbal else None
             if placement and not placement.is_identity:
                 from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs, owner_gradients
 
                 ref_inputs = physical_inputs(inputs, placement.snapshot, rank, report_group)
                 expert_start = rank * placement.snapshot.physical_slots
-                report["flexbal_receive_counts"] = placement.snapshot.receive_counts.tolist()
-                report["plan_digest"] = placement.snapshot.digest
+                check["flexbal_receive_counts"] = placement.snapshot.receive_counts.tolist()
+                check["plan_digest"] = placement.snapshot.digest
             partial = run_reference(
                 ref_inputs,
                 x.device,
@@ -370,27 +368,27 @@ def main():
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
                 del sy, sdx, sdw1, sdw2
             del ref_inputs
-            report["output_sha256"] = {name: digest(value) for name, value in values.items()}
-            report["bitwise_equal"] = {
+            check["output_sha256"] = {name: digest(value) for name, value in values.items()}
+            check["bitwise_equal"] = {
                 name: value.dtype == reference[name].dtype
                 and value.shape == reference[name].shape
-                and report["output_sha256"][name] == digest(reference[name])
+                and check["output_sha256"][name] == digest(reference[name])
                 for name, value in values.items()
             }
-            for name, same in report["bitwise_equal"].items():
+            for name, same in check["bitwise_equal"].items():
                 if same:
                     continue
                 actual = values[name].detach().contiguous().cpu()
                 expected = reference[name].detach().contiguous().cpu()
                 if actual.dtype != expected.dtype or actual.shape != expected.shape:
-                    report.setdefault("mismatch", {})[name] = {
+                    check.setdefault("mismatch", {})[name] = {
                         "actual": str((actual.shape, actual.dtype)),
                         "expected": str((expected.shape, expected.dtype)),
                     }
                     continue
                 width = actual.element_size()
                 a, b = actual.view(torch.uint8).reshape(-1, width), expected.view(torch.uint8).reshape(-1, width)
-                count, first = 0, None
+                count, first, max_error, difference_sq, reference_sq = 0, None, 0.0, 0.0, 0.0
                 for start in range(0, len(a), 1 << 20):
                     end = start + (1 << 20)
                     different = (a[start:end] != b[start:end]).any(dim=1)
@@ -398,13 +396,41 @@ def main():
                     if n and first is None:
                         first = start + int(different.nonzero()[0].item())
                     count += n
-                report.setdefault("mismatch", {})[name] = {
+                    target = expected.flatten()[start:end].float()
+                    error = actual.flatten()[start:end].float() - target
+                    max_error = max(max_error, error.abs().max().item())
+                    difference_sq += error.square().sum(dtype=torch.float64).item()
+                    reference_sq += target.square().sum(dtype=torch.float64).item()
+                check.setdefault("mismatch", {})[name] = {
                     "elements": count,
+                    "max_abs": max_error,
+                    "relative_l2": (difference_sq / max(reference_sq, 1e-30)) ** 0.5,
                     "first_flat_index": first,
                     "actual": actual.flatten()[first].item(),
                     "expected": expected.flatten()[first].item(),
                 }
             del values, reference, partial
+
+        if precision:
+            n_batches = len(route_batches) if route_batches is not None else 1
+            pending = []
+            for mb in range(n_batches):
+                y, counts = forward(with_counts=True, microbatch=mb)
+                pending.append((y, counts, op.last_plan if args.flexbal else None))
+            checks = [{} for _ in pending]
+            for mb in reversed(range(n_batches)):
+                y, counts, placement = pending.pop()
+                gradients = torch.autograd.grad(y, leaves, dy)
+                actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
+                if route_batches is not None:
+                    inputs["ids"] = route_batches[mb].flatten(0, 1)
+                check_microbatch(actual, placement, checks[mb])
+                del y, counts, gradients, actual
+            report.update(checks[0])
+            if n_batches > 1:
+                report["microbatch_checks"] = checks
+                report["bitwise_equal"] = {key: all(check["bitwise_equal"][key] for check in checks)
+                                           for key in checks[0]["bitwise_equal"]}
         del inputs
         if args.microbatches and (args.skip != "performance" or args.timer):
             grouped_samples(
@@ -449,6 +475,9 @@ def main():
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) for r in reports)
         if rank == 0:
+            if args.timer and world == 8:
+                from experiments.megamoe.tests.w8a8.merge_rank_traces import export
+                export(args.output / "timer")
             summary = {}
             for kind in ("event_ms", "kernel_ms", "weight_quant_ms"):
                 if kind in report:
