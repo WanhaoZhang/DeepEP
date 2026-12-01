@@ -101,3 +101,15 @@ def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES)):
         wave_stride=wave_stride,
         elements=waves + (cores * wave_stride if with_waves else 0),
     )
+
+# Device checkpoints from DEEPEP_RANK_MARKS, in writer order.
+RANK_PLANNER_LANES = 32
+RANK_PLANNER_MARKS = (
+    "ENTRY", "HIST_BEGIN", "HIST_CORE", "HIST_JOIN", "HIST_PUBLISH",
+    "PUBLISH_LOCAL", "PUBLISH_SIGNAL", "PUBLISH_PEER", "PUBLISH_JOIN", "GATHER_DMA",
+    "INIT_TRANSFERS", "GATHER_JOIN", "OWNER_LOAD", "OWNER_JOIN", "DEST_QUOTA",
+    "QUOTA_JOIN", "EXPERT_ALLOC", "ALLOC_JOIN", "REPLICA_MAP", "SOURCE_QUOTA",
+    "SOURCE_PREFIX", "PREFIX_JOIN", "CURSOR_TOTAL", "TOTAL_JOIN", "CURSOR_PREFIX",
+    "CURSOR_JOIN", "ROUTE_IDS", "RETIRE_LOCAL", "RETIRE_SIGNAL", "RETIRE_PEER",
+    "RETIRE_JOIN",
+)

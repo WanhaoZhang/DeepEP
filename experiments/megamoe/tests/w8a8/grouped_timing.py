@@ -3,7 +3,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager, ExitStack
-from time import sleep
+from time import perf_counter_ns, sleep
 from unittest.mock import patch
 
 import torch
@@ -125,13 +125,16 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         return launch
 
     samples = defaultdict(list)
+    wall_samples = defaultdict(list)
 
     def group(measure=False, capture=None, check=False):
         outputs, forward_ms, backward_ms = [], [], []
+        forward_wall, backward_wall = [], []
         for i in range(args.microbatches):
             pace(0.002)
             branch.events = {} if measure else None
             if measure:
+                wall_start = perf_counter_ns()
                 start = stamp()
             selected = check and i == args.microbatches - 1
             if selected and capture is not None:
@@ -145,12 +148,14 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             if measure:
                 end = stamp()
                 end.synchronize()
+                forward_wall.append((perf_counter_ns() - wall_start) / 1e6)
                 forward_ms.append(start.elapsed_time(end))
                 branch.record(start, samples)
         for i in range(args.microbatches):
             pace(0.010 if i == 0 else 0.002)
             branch.events = {} if measure else None
             if measure:
+                wall_start = perf_counter_ns()
                 start = stamp()
             grads = backward(outputs.pop())
             if check and i == 0:
@@ -159,10 +164,15 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             if measure:
                 end = stamp()
                 end.synchronize()
+                backward_wall.append((perf_counter_ns() - wall_start) / 1e6)
                 backward_ms.append(start.elapsed_time(end))
                 branch.record(start, samples)
         branch.events = None
         if measure:
+            backward_wall.reverse()
+            wall_samples["forward"].extend(forward_wall)
+            wall_samples["backward"].extend(backward_wall)
+            wall_samples["complete"].extend(a+b for a, b in zip(forward_wall, backward_wall, strict=True))
             backward_ms.reverse()
             samples["forward"].extend(forward_ms)
             samples["backward"].extend(backward_ms)
@@ -216,6 +226,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
             }
             report["event_ms"] = dict(samples)
+            report["wall_ms"] = dict(wall_samples)
             with aligned_native_launches(op, report_group):
                 report["kernel_ms"] = kernel_samples(
                     group,

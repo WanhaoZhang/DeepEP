@@ -495,7 +495,7 @@ def main():
                 from experiments.megamoe.tests.w8a8.merge_rank_traces import export
                 export(args.output / "timer")
             summary = {}
-            for kind in ("event_ms", "kernel_ms", "weight_quant_ms"):
+            for kind in ("event_ms", "wall_ms", "kernel_ms", "weight_quant_ms"):
                 if kind in report:
                     summary[kind] = {
                         scope: event_stats([max(v) for v in zip(*(r[kind][scope] for r in reports), strict=True)])

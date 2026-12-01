@@ -500,7 +500,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     raise ValueError("Use dispatch_rebuilder_factory(physical_ids, local_slots) with FlexBal")
                 if ids.numel() > buffer.max_recv_tokens:
                     raise ValueError("Average execution count exceeds max_recv_tokens")
-                outputs = buffer._balance.rank_outputs(ids)
+                timer_capture = getattr(buffer, "_timer_capture", None)
+                outputs = buffer._balance.rank_outputs(ids, timer_capture is not None)
         except Exception as failure:
             if buffer.flexbal:
                 from ._rank_plan import rank_control
@@ -515,6 +516,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                       call_signature("W8A8 forward", signature), p, buffer.flexbal_fixed_owner)
             placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                        buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
+            if timer_capture is not None:
+                timer_capture.rank_workspace = workspace
             buffer.last_plan = placement
             buffer._sequence += 1
             if not placement.is_identity:
