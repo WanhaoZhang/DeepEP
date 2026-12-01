@@ -120,7 +120,16 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
 
 
 def _execution_weights(owner, w1, w2, placement, allocations):
-    q1, q2 = _quantize(w1), _quantize(w2)
+    prepared = getattr(placement, "forward_weights", None)
+    if prepared is None:
+        q1, q2 = _quantize(w1), _quantize(w2)
+    else:
+        placement.forward_weights = None
+        q1, q2, event = prepared
+        caller = torch.npu.current_stream()
+        caller.wait_event(event)
+        for value in (*q1, *q2):
+            value.record_stream(caller)
     if placement is None or placement.is_identity:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
@@ -272,6 +281,8 @@ class W8A8Function(torch.autograd.Function):
             owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
             *((placement,) if placement is not None else ())
         )
+        if placement is not None:
+            placement.physical_counts = state.counts
         if finish_forward is not None:
             sy, shared_z = finish_forward()
             out.copy_((out.float() + sy.float()).to(out.dtype))
@@ -502,6 +513,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     raise ValueError("Average execution count exceeds max_recv_tokens")
                 timer_capture = getattr(buffer, "_timer_capture", None)
                 outputs = buffer._balance.rank_outputs(ids, timer_capture is not None)
+                # Independent of placement. Quantize immutable home weights while the
+                # caller runs the rank planner; sparse publication joins both streams.
+                stream = buffer._weight_stream
+                stream.wait_stream(caller)
+                with torch.no_grad(), torch.npu.stream(stream):
+                    w1.record_stream(stream)
+                    w2.record_stream(stream)
+                    forward_weights = (_quantize(w1), _quantize(w2), stream.record_event())
         except Exception as failure:
             if buffer.flexbal:
                 from ._rank_plan import rank_control
@@ -516,6 +535,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                       call_signature("W8A8 forward", signature), p, buffer.flexbal_fixed_owner)
             placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                        buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
+            placement.forward_weights = forward_weights
             if timer_capture is not None:
                 timer_capture.rank_workspace = workspace
             buffer.last_plan = placement

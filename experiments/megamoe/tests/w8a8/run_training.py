@@ -347,13 +347,22 @@ def main():
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
         def check_microbatch(values, placement, check):
             ref_inputs, expert_start = inputs, rank * args.expert_per_rank
+            if placement:
+                import numpy as np
+
+                snapshot = placement.snapshot
+                observed = placement.physical_counts.detach().cpu().numpy()
+                np.testing.assert_array_equal(observed, snapshot.execution_counts[rank, :len(observed)])
+                check["physical_slot_counts"] = observed.tolist()
+                check["flexbal_receive_counts"] = snapshot.receive_counts.tolist()
+                check["replica_copies"] = snapshot.copies.tolist()
+                check["plan_digest"] = snapshot.digest
+                check["identity_execution"] = placement.is_identity
             if placement and not placement.is_identity:
                 from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs, owner_gradients
 
                 ref_inputs = physical_inputs(inputs, placement.snapshot, rank, report_group)
                 expert_start = rank * placement.snapshot.physical_slots
-                check["flexbal_receive_counts"] = placement.snapshot.receive_counts.tolist()
-                check["plan_digest"] = placement.snapshot.digest
             partial = run_reference(
                 ref_inputs,
                 x.device,
