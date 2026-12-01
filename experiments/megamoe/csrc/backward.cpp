@@ -91,11 +91,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     if (source_replay) {
         TORCH_CHECK(dispatchOutput.scalar_type() == torch::kBFloat16 && dispatchOutput.device() == gradY.device() &&
-                        dispatchOutput.sizes() == gradY.sizes(), "source X must match grad_y's BF16 shape and device");
+                        dispatchOutput.sizes() == gradY.sizes(),
+                    "source X must match grad_y's BF16 shape and device");
         allocations_.RecordIfForeign(dispatchOutput);
         tiling.replaySourceX = reinterpret_cast<uint64_t>(dispatchOutput.data_ptr());
-        dispatchOutput = torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)},
-                                      gradY.options().dtype(torch::kUInt8));
+        dispatchOutput =
+            torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
     } else {
         TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
                         static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
@@ -225,7 +226,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16)
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
@@ -331,6 +332,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
     }
     a.peers = address(peers_);
+    a.udmaStages = udma_stages;
     a.dispatchBf16 = dispatch_bf16;
     a.x = inputAddress(dy);
     a.packedP = inputAddress(packed_p);

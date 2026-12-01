@@ -103,13 +103,18 @@ public:
     {
         trainingTimer_ = timer;
     }
-    __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging)
+    __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp,
+                                             GM_ADDR staging)
     {
         if (staging) {
             const auto* t = params_.tilingData;
             params_.workspaceInfo.trainingRank = rankId_;
-            params_.workspaceInfo.combineRowsReady = staging;
-            params_.workspaceInfo.dispatchStaging = staging + ((uint64_t(t->maxOutputSize) + 255) / 256 + moeExpertPerRank_) * 64;
+            const uint64_t flags = (t->udmaStages & MegaMoeTransport::ForwardCombine)
+                                       ? ((uint64_t(t->maxOutputSize) + 255) / 256 + moeExpertPerRank_) * 64
+                                       : 0;
+            params_.workspaceInfo.combineRowsReady = flags ? staging : nullptr;
+            params_.workspaceInfo.dispatchStaging =
+                (t->udmaStages & MegaMoeTransport::ForwardDispatch) ? staging + flags : nullptr;
         }
         params_.workspaceInfo.savedDispatchBf16Ptr = scales ? nullptr : dispatch;
         params_.workspaceInfo.savedDispatchFp8Ptr = scales ? dispatch : nullptr;
@@ -678,7 +683,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                                                     sent.tokenIndexInExpert + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.
                 const uint64_t physical = slots ? uint64_t(sentWaves % slots) * mGroupsPerWave_ * GMM1_TILE_M +
-                                                   sent.globalTokenIndex - pending.begin.globalTokenIndex
+                                                      sent.globalTokenIndex - pending.begin.globalTokenIndex
                                                 : sent.globalTokenIndex;
                 uint32_t seq = 0;
                 for (uint32_t done = 0; done < owned.count;) {
@@ -686,8 +691,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     const uint32_t first = owned.start + done;
                     PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, sent.globalTokenIndex + first, n, 0U);
                     auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
-                    CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_,
-                                                            data, first, n, 0U, seq);
+                    CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
+                                                            first, n, 0U, seq);
                     DrainCombineRowBuffers(seq, buffers.rowBufferCount);
                     done += n;
                 }
@@ -710,7 +715,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     while (produced.expertIdx < moeExpertPerRank_) {
         if (slots && producedWaves - sentWaves >= slots) send(true);
         DispatchNextWave(produced, producedWaves++);
-        while (sentWaves < producedWaves && send(false)) {}
+        while (sentWaves < producedWaves && send(false)) {
+        }
     }
     while (sentWaves < producedWaves) send(true);
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
@@ -922,7 +928,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 #ifdef DEEPEP_MEGAMOE_UDMA
         if (params_.workspaceInfo.combineRowsReady) {
             const uint64_t group = uint64_t(gmm2Position.globalTokenIndex) / L1_TILE_M_256 + gmm2Position.expertIdx;
-            gmm2AddrInfo.combineRowsReady = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady) + group * INT_CACHELINE;
+            gmm2AddrInfo.combineRowsReady =
+                reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady) + group * INT_CACHELINE;
         }
 #endif
         if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {

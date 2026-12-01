@@ -175,6 +175,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         source_replay,
         token_pair,
         dispatch_bf16,
+        udma_stages,
     ):
         assert not dispatch_bf16
         assert source_replay and not token_pair
@@ -213,6 +214,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         _prepare_w8a8_backward=lambda dy: SimpleNamespace(backward=backward),
         save_dispatched_x=False,
         dispatch_bf16=False,
+        _udma_stages=0,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
         shared_precision="bf16",

@@ -31,7 +31,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 8:
+    if getattr(extension, "api_protocol", None) != 9:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -117,6 +117,11 @@ class SymmBuffer:
         save_shared_gate_up: bool = True,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
+        forward_dispatch: str | None = None,
+        forward_combine: str | None = None,
+        backward_redispatch: str | None = None,
+        backward_dispatch: str | None = None,
+        backward_combine: str | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -126,10 +131,22 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
+        udma_stages = 0
         if gmm1_save_type is None:
             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
         error = None
         try:
+            udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
+            for i, engine in enumerate(stages):
+                if engine not in (None, "mte", "udma"):
+                    raise ValueError("Training transport must be mte or udma")
+                if engine is not None and not need_grad:
+                    raise ValueError("Stage transport settings require a training buffer")
+                if engine == "udma" and not udma_available:
+                    raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
+                if engine == "udma" or (engine is None and udma_available):
+                    udma_stages |= 1 << i
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
             integer("num_topk", num_topk, 1, min(32, num_experts))
@@ -201,6 +218,7 @@ class SymmBuffer:
             save_shared_gate_up,
             dispatch_bf16,
             shared_precision,
+            udma_stages,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -241,6 +259,7 @@ class SymmBuffer:
         self.shared_backward = None
         self.shared_forward = None
         self.dispatch_bf16 = dispatch_bf16
+        self._udma_stages = udma_stages
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -263,7 +282,7 @@ class SymmBuffer:
             timeout,
             bf16=bf16,
             w8a8_training=w8a8_training,
-            udma_qps=ext.training_udma_qps() if need_grad and hasattr(ext, "training_udma_qps") else 0,
+            udma_qps=ext.training_udma_qps() if udma_stages else 0,
             debug_collectives=debug_collectives,
         )
         if bf16:

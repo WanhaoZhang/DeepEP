@@ -457,7 +457,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
         // Training assigns the complete row band to the paired AIV1.
-        if (params.workspaceInfo.savedRoutesPtr && GetSubBlockIdx() == 1U) {
+        if (params.workspaceInfo.combineRowsReady && GetSubBlockIdx() == 1U) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
@@ -482,7 +482,8 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                     ++end;
                 DrainCombineRowBuffers(rowSequence, rowBufferCount);
                 MegaMoeUrma::PutForwardRows(dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
-                                            route.dstRankId, GetBlockIdx() / GetTaskRation(), [&](uint32_t j) __aicore__ {
+                                            route.dstRankId, GetBlockIdx() / GetTaskRation(),
+                                            [&](uint32_t j) __aicore__ {
                                                 return CombineImpl::GetCombineDstRowIndex(
                                                     CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                                             });

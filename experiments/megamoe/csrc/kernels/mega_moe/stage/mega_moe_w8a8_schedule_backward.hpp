@@ -99,15 +99,8 @@ template <class Visit>
 __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                           const Visit& visit) const
 {
-    const uint32_t parts = (workers + a.world - 1U) / a.world;
-    for (uint32_t task = worker; task < a.world * parts; task += workers) {
-        const uint32_t source = task / parts;
-        const uint32_t begin = SourceRow(expert, source), end = SourceRow(expert, source + 1U);
-        const uint32_t share = (end - begin + parts - 1U) / parts;
-        const uint32_t first = begin + task % parts * share;
-        const uint32_t last = first + share < end ? first + share : end;
-        if (first < last) visit(source, first, last);
-    }
+    MegaMoeImpl::VisitReplayPeerRanges(
+        a.world, worker, workers, [&](uint32_t source) __aicore__ { return SourceRow(expert, source); }, visit);
 }
 
 __aicore__ inline void FusedTrain::DispatchTiles()
@@ -226,7 +219,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
                       job);
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if (backward) {
+        if (backward && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
             // The second word in each zeroed M-block cache line counts completed dX columns.
@@ -244,7 +237,7 @@ __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& expert, uint32_t& se
 {
     const uint32_t worker = VCore() / 2;
 #ifdef DEEPEP_MEGAMOE_UDMA
-    {
+    if (a.udmaStages & MegaMoeTransport::BackwardCombine) {
         while (expert < a.experts) {
             const uint32_t row = sequence * 256, m = Rows(expert);
             if (row >= m) {
@@ -695,7 +688,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
         if (overlapRoutedDhp && VCore() % 2) DispatchTiles();
         if (VCore() % 2) {
-            if (!overlapRoutedDhp && (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
+            if (!overlapRoutedDhp &&
+                (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
                 PrepareRawRows(worker, GetBlockNum());
             }
             if (shared && !overlapRoutedDhp) PublishFlag(REPLAY_READY, 0, worker, 1);
@@ -704,7 +698,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (!shared && !startFromSavedX) VectorPublish();
         if (!overlapRoutedDhp && VCore() % 2) DispatchTiles();
-        if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp) WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp)
+            WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp);
         if (OwnsDxCombine()) {

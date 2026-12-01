@@ -227,7 +227,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                         bool fp32_topk, const StreamAllocations& inputs,
-                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16)
+                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
+                                        uint32_t udma_stages)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -256,7 +257,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     auto options = x.options();
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
-        save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8)) : torch::Tensor{},
+        save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8))
+                          : torch::Tensor{},
         save_dispatched_x && !dispatch_bf16 ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
         torch::empty({capacity, static_cast<int64_t>(MegaMoeImpl::META_INFO_SIZE)}, options.dtype(torch::kInt32)),
         save_gate_up ? torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
@@ -264,6 +266,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                      : torch::Tensor{},
         torch::Tensor{}};
     auto tiling = tiling_;
+    tiling.udmaStages = udma_stages;
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
@@ -296,15 +299,18 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     const int64_t lanes = platform_.aic;
     const int64_t maxWire = AlignUp(2 * h, int64_t{512}) + AlignUp(4 * k, int64_t{512}) + 512;
     const int64_t readyBytes = ((capacity + 255) / 256 + e) * 64;
-    staging = torch::empty({readyBytes + lanes * tiling.dispatchBufferConfig.bufferCount * maxWire},
-                           options.dtype(torch::kUInt8));
-    staging.narrow(0, 0, readyBytes).zero_();
+    const int64_t flags = (udma_stages & MegaMoeTransport::ForwardCombine) ? readyBytes : 0;
+    const int64_t scratch = (udma_stages & MegaMoeTransport::ForwardDispatch)
+                                ? lanes * tiling.dispatchBufferConfig.bufferCount * maxWire
+                                : 0;
+    if (flags + scratch) staging = torch::empty({flags + scratch}, options.dtype(torch::kUInt8));
+    if (flags) staging.narrow(0, 0, flags).zero_();
 #endif
     mega_moe_w8a8_training_forward_do(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
                                       ptr(ids), ptr(p), ptr(w1), ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts),
                                       ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales), ptr(saved.routes),
-                                      ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
-                                      ptr(saved.timer), &local.args);
+                                      ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling),
+                                      ffts_, ptr(saved.timer), &local.args);
     return saved;
 }
 
@@ -376,9 +382,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t n = weightLayout.n;
     TORCH_CHECK(shared.empty() || shared.size() == 4, "Expected X, shared W1, W2 and Gate/Up");
     SharedBF16Launch local(shared, x, swigluLimit, allocations_, false);
-    auto tiling =
-        TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
-                      weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
+    auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
+                                weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
 
     tiling.shared = local.args;
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);

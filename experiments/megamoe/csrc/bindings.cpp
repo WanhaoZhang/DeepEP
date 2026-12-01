@@ -11,7 +11,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 8;
+    module.attr("api_protocol") = 9;
     module.attr("quantized_enabled") = true;
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
@@ -55,7 +55,8 @@ PYBIND11_MODULE(_C, module)
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
-             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false)
+             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kDefault)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     using deepep::megamoe::W8A8BackwardPlan;
     module.def("w8a8_backward_buffer_size", &deepep::megamoe::w8a8_backward_buffer_size, py::arg("world"),
@@ -70,7 +71,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false);
+             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kDefault);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
@@ -91,9 +93,9 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("dw2", &BackwardResult::dw2)
         .def_readonly("timer", &BackwardResult::timer);
     py::class_<BF16Plan>(module, "BF16Plan")
-        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int>(), py::arg("address"), py::arg("bytes"),
-             py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0)
+        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t>(), py::arg("address"),
+             py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
+             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = MegaMoeTransport::kDefault)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),

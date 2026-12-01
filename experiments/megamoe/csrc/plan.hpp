@@ -55,7 +55,8 @@ public:
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
-                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16);
+                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
+                                      uint32_t udma_stages);
 
     int64_t workspace_bytes() const
     {
@@ -88,7 +89,7 @@ public:
         torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
-        bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16);
+        bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages);
 
 private:
     PlatformInfo platform_;
@@ -137,7 +138,7 @@ struct BackwardResult {
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
-             int ranks_per_node = 0);
+             int ranks_per_node = 0, uint32_t udma_stages = MegaMoeTransport::kDefault);
 
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
@@ -192,6 +193,7 @@ private:
     torch::Tensor workspace_;
     c10::optional<c10::Stream> context_stream_;
     c10::optional<c10::Stream> workspace_stream_;
+    uint32_t udma_stages_;
     bool weight_before_gmm2_;
     int ranks_per_node_;
 

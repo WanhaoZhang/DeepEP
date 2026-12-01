@@ -140,6 +140,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         allocations,
         shared,
         owner.dispatch_bf16,
+        owner._udma_stages,
     )
     return state, q1, allocations
 
@@ -372,6 +373,7 @@ class W8A8Function(torch.autograd.Function):
                 ctx.source_replay,
                 token_pair,
                 ctx.dispatch_bf16,
+                owner._udma_stages,
             )
             if capture is not None:
                 capture.backward = timer

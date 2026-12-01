@@ -74,6 +74,7 @@ def prepare_plan(b, bs, limit, save_type):
             b.x[:bs],
             b.need_grad,
             b.ranks_per_node,
+            b._udma_stages,
         )
         plan.prepare(
             bs,
@@ -148,7 +149,10 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y, *shared)):
+        if any(
+            stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+            for t in (x, ids, p, w1, w2, y, *shared)
+        ):
             raise ValueError("Cumulative stats must not overlap inputs or output")
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
@@ -167,7 +171,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             if capture is not None:
                 capture.claim()
             extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared else ()
-            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra)
+            result = plan.forward(
+                y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra
+            )
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

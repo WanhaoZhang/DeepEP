@@ -191,6 +191,7 @@ BF16 支持 EP=2～1024，E 须能被 EP 整除，每卡 1～32 个路由专家�
 `gmm1_save_type` 决定 Gate/Up 的来源，默认保存 BF16，也可选 `mxfp8` 量化保存或 `none` 在反向重算，见[反向调度](#bf16-反向调度)。dP 在 FP32 中计算并归约，送入 GMM 的 Hp 和 dZ 使用 BF16。SHMEM 窗口由运行时持有，Host Plan 借用该窗口，按输入形状、类型和保存配置复用 tiling 及前向临时 workspace；权重布局在每次调用时确定。Host 和设备使用同一套缓冲区偏移公式。
 
 每张源卡在 SHMEM 中按 token 存一份前向 X，反向在同一区域存一份 dY。专家卡按路由索引取行。
+融合共享专家反向且路由 Gate/Up 已保存时，AIV0 搬运路由 dY，AIV1 同时计算共享 SwiGLU 梯度。算子内重传 X 时临时借用 dX 回传区发布源 X，所有 peer 取完 X 后再写回 dX。路由 Gate/Up 需要重算时，先取齐重算所需的 X。
 路由索引、前乘所需的 p 和 Combine 回传槽按每卡源 token 数乘以 TopK 分配。 每次反向读取对应前向保存的索引，因此多个 microbatch 可以连续前向后逆序反向。
 
 训练时 `SymmBuffer(..., save_dispatched_x=True)` 默认将专家端 X 和 TopK weight 保存在本次前向的 autograd context 中。行序依次为本地专家、源 EP rank、源内 token/TopK slot。BF16、MXFP8 的 Gate/Up 也按此顺序保存，MXFP8 的 scale 和 clipping 掩码与对应行对齐。
@@ -244,7 +245,7 @@ python -m pip show ascend-deepep
 
 `build.sh` 默认开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_TIMER`，自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器，`DEEPEP_MEGAMOE_TIMER=OFF` 可关闭设备打点。已激活 Conda 时，脚本优先使用该环境的运行库。
 
-BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`，默认 `OFF`，远端数据通过 MTE 搬运。设为 `ON` 时，前向 Dispatch X、反向 Dispatch dY 和算子内重传 X 使用 UDMA GET，前向 Combine Y、反向 Combine dX 使用 UDMA PUT。本卡数据使用本地拷贝。
+BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。默认 `OFF` 时使用 MTE。设为 `ON` 时默认使用 UDMA，也可以在构造 `SymmBuffer` 时分别给 `forward_dispatch`、`forward_combine`、`backward_redispatch`、`backward_dispatch`、`backward_combine` 传入 `"mte"` 或 `"udma"`。例如仅将前向 Dispatch X 切回 MTE，可传 `forward_dispatch="mte"`。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
 
 已有 SDK 可通过 `SHMEM_ROOT`、`CATLASS_ROOT` 指定。仓内子模块须与[依赖锁文件](../../dependencies.lock.json)一致，且工作区干净。需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。wheel 位于 `dist/build-*/`，运行前按脚本输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 
@@ -385,6 +386,8 @@ python -m pytest experiments/megamoe/tests -q
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
 W8A8 训练示例（8 卡）：
+
+验证脚本默认以每个专家的 32×32 权重块为单位量化 W1/W2，共享 MXFP8 专家使用相同规则。前反向复用同一组 FP8 值，按 GEMM 方向排列 E8M0 scale。指定 `--weight-quant 1d` 可复现原有沿 K 每 32 个值量化的测试。2D 权重在计时前准备，单独报告准备耗时。
 
 ```bash
 torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_training.py \

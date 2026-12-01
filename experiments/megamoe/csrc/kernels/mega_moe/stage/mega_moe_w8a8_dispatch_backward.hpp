@@ -45,7 +45,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             continue;
         }
 #ifdef DEEPEP_MEGAMOE_UDMA
-        const bool useUrma = remote;
+        const bool useUrma = remote && (a.udmaStages & MegaMoeTransport::BackwardDispatch);
         if (useUrma) {
             // Scratch sits between the row map and the second quantization input slot.
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};

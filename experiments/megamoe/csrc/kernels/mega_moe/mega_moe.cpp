@@ -88,10 +88,13 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 }
 
 // Training uses the same Wave, selecting its pre-GMM2 route weighting.
-__schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
-    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1, GM_ADDR w2, GM_ADDR s1, GM_ADDR s2, GM_ADDR y,
-    GM_ADDR counts, GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
-    MegaMoeTilingData tiling, uint64_t ffts_addr, GM_ADDR timerAddr, MegaMoeImpl::SharedBF16Args shared)
+__schedmode__(1) __global__
+    __mix__(1, 2) void mega_moe_w8a8_training_forward(GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1,
+                                                      GM_ADDR w2, GM_ADDR s1, GM_ADDR s2, GM_ADDR y, GM_ADDR counts,
+                                                      GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales,
+                                                      GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
+                                                      MegaMoeTilingData tiling, uint64_t ffts_addr, GM_ADDR timerAddr,
+                                                      MegaMoeImpl::SharedBF16Args shared)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -121,8 +124,8 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_w8a8_training_fo
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     mega_moe_w8a8_training_forward<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
-                                                                    workspace, dispatch, scales, routes, gate_up, staging,
-                                                                    tiling, ffts_addr, timer, *shared);
+                                                                    workspace, dispatch, scales, routes, gate_up,
+                                                                    staging, tiling, ffts_addr, timer, *shared);
 }
 
 // The Host pass needs only the launch signatures and shared tiling layout.
@@ -212,11 +215,16 @@ __mix__(1, 2) __global__ __aicore__
     op.Init(context, gradY, topkWeights, weight1, weight2, gradX, gradTopkWeights, gradWeight1, gradWeight2,
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
-    if (tilingData.shared.w1) {
-        MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
-            [&]() __aicore__ { if (tilingData.replaySourceX) op.PublishReplay(); },
-            [&]() __aicore__ { if (tilingData.replaySourceX) op.FetchReplay(); });
-    } else if (tilingData.replaySourceX) {
+    if (tilingData.shared.w1 && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
+        MegaMoeSharedBF16::Backward(
+            tilingData.shared, &timer,
+            [&]() __aicore__ {
+                if (tilingData.replaySourceX) op.PublishReplay();
+            },
+            [&]() __aicore__ {
+                if (tilingData.replaySourceX) op.FetchReplay();
+            });
+    } else if (!tilingData.shared.w1 && tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
             op.FetchReplay();

@@ -23,7 +23,7 @@ def buffer(monkeypatch):
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device: stream))
 
     class Plan:
-        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node):
+        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node, udma_stages):
             self.before = weight_before_gmm2
             self.ranks_per_node = ranks_per_node
             plans.append(self)
@@ -47,8 +47,21 @@ def buffer(monkeypatch):
             )
 
         def backward(
-            self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
-            shared=(), recompute_shared=False, source_replay=False,
+            self,
+            dy,
+            p,
+            w1,
+            w2,
+            counts,
+            saved,
+            dispatch,
+            capacity,
+            limit,
+            mode,
+            capture_timer,
+            shared=(),
+            recompute_shared=False,
+            source_replay=False,
         ):
             assert mode == self.spec[-2]
             self.replay_source = dispatch if source_replay else None
@@ -83,6 +96,7 @@ def buffer(monkeypatch):
     b.save_dispatched_x = True
     b.dispatch_rebuilder = None
     b.need_grad = True
+    b._udma_stages = 0
     b.ranks_per_node = 0
     b.gmm1_save_type = "bf16"
     b.mma_type = "bf16xbf16"

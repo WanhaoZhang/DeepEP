@@ -177,6 +177,8 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         hooks = [(_w8a8, "_quantize"), (training_reference, "feature_quant")]
         if hasattr(_w8a8, "_shared_w1_transposed"):
             hooks.append((_w8a8, "_shared_w1_transposed"))
+        if args.weight_quant == "2d":
+            hooks = []
         for module, name in hooks:
             stack.enter_context(patch.object(module, name, cached(getattr(module, name))))
         y, _ = forward()
@@ -192,7 +194,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             ):
                 cls = type(plan)
                 stack.enter_context(patch.object(cls, method, timed_native(getattr(cls, method), name)))
-            report["weight_quant_ms"] = {}
+            report.setdefault("weight_quant_ms", {})
             for direction, views in weight_views.items():
                 times = []
                 for i in range(1 + args.loops):
