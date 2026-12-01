@@ -750,6 +750,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp) WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp);
+        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+        const bool ownerLane = splitOwner && !OwnsDxCombine();
+        // Every DZ/X/dY consumer has published its per-expert readiness on this
+        // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
+        // its sister lane can still be returning dX across the fabric.
+        if (ownerLane) gradientTiles_.ReduceMatrix(1, VCore() / 2, GetBlockNum(), Addr(a.dw2), timer_);
         if (OwnsDxCombine()) {
             while (SendNextDxTile(combineExpert, combineSequence, true)) {
             }
@@ -766,15 +772,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
 
         for (uint32_t e = 0; e < a.experts; ++e)
-            if (!Rows(e) && (!a.balanceMap || e < a.experts / 2)) {
+            // A replicated empty home is initialized by SumTile from zero.
+            // A separate late zero would race the early owner dW2 write.
+            if (!Rows(e) && (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e)))) {
                 Zero(a.dw1 + uint64_t(e) * 2 * a.ffn * a.hidden * 2, uint64_t(2 * a.ffn) * a.hidden * 2);
                 Zero(a.dw2 + uint64_t(e) * a.hidden * a.ffn * 2, uint64_t(a.hidden) * a.ffn * 2);
             }
 
         RankFence(1);
-        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
-        if (splitOwner && !OwnsDxCombine()) {
-            gradientTiles_.Reduce(VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, timer_);
+        if (ownerLane) {
+            gradientTiles_.ReduceMatrix(0, VCore() / 2, GetBlockNum(), Addr(a.dw1), timer_);
         } else {
             if (shared) {
                 for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 2);
