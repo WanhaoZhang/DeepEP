@@ -130,7 +130,7 @@ def main():
     sys.path.insert(0, str(test_dir / "bf16"))
     import torch
     import torch.distributed as dist
-    from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe
+    from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
@@ -165,26 +165,26 @@ def main():
         leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
-        prepared_weights = reference_weight_quant = None
+        shared_blocks = reference_weight_quant = None
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record()
+        prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
         if args.weight_quant == "2d":
-            prepared_weights = BlockWeights()
-            start = torch.npu.Event(enable_timing=True)
-            end = torch.npu.Event(enable_timing=True)
-            start.record()
-            with torch.no_grad():
-                for weight in (w1, w2):
-                    prepared_weights.prepare(weight)
-                if shared_weights and args.shared_precision == "mxfp8":
-                    prepared_weights.prepare(shared_weights[0], shared_gate_up=True)
-                    prepared_weights.prepare(shared_weights[1])
-            end.record()
-            end.synchronize()
-            prepare_ms = start.elapsed_time(end)
-            prepared_weights.install(weight_hooks)
+            if shared_weights and args.shared_precision == "mxfp8":
+                shared_blocks = BlockWeights()
+                with torch.no_grad():
+                    shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
+                    shared_blocks.prepare(shared_weights[1])
+                shared_blocks.install(weight_hooks)
 
             # Independently quantize the original BF16 view, including W.T, for the oracle.
             def reference_weight_quant(weight):
                 return block_quant(weight)[:2]
+
+        end.record()
+        end.synchronize()
+        prepare_ms = start.elapsed_time(end)
 
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
         operator_shared = args.shared_expert == "fused" or external_forward
@@ -258,7 +258,7 @@ def main():
 
             gate_weight, up_weight = local_w1[0].chunk(2)
             if args.shared_precision == "mxfp8":
-                quant = reference_weight_quant if reference else (prepared_weights.get if prepared_weights else None)
+                quant = reference_weight_quant if reference else (shared_blocks.get if shared_blocks else None)
 
                 def project(x, w):
                     return SharedMXLinear.apply(x, w, quant)
@@ -313,6 +313,7 @@ def main():
                 *(shared_weights if operator_shared else ()),
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
+                prepared_weights=prepared_weights,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -345,8 +346,7 @@ def main():
             return result
 
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
-        if prepared_weights is not None:
-            report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
+        report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
         if precision:
             partial = run_reference(
                 inputs,
@@ -409,7 +409,7 @@ def main():
                 report,
                 forward,
                 lambda y: torch.autograd.grad(y, leaves, dy),
-                (w1, w2, *shared_weights),
+                shared_weights,
                 branch,
                 report_group,
                 kernel_samples,

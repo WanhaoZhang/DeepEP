@@ -781,17 +781,19 @@ def _run(
 
 
 def prepare_w8a8_weights(
-    l1_weights: Tensor, l2_weights: Tensor
+    l1_weights: Tensor, l2_weights: Tensor, *, weight_quant: str = "2d"
 ) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
     """Build both MXFP8 orientations from the same local FP32 or BF16 routed weights.
 
+    "2d" uses one E8M0 scale per 32x32 block and transposes the same FP8
+    values for backward. "1d" quantizes each orientation separately along K.
     Pass the result as prepared_weights for calls using this parameter version.
     Storage contains quantized values and scales only. The positional weight
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
     """
     from ._w8a8 import prepare_weights
 
-    return prepare_weights(l1_weights, l2_weights)
+    return prepare_weights(l1_weights, l2_weights, weight_quant)
 
 
 def fp8_fp4_mega_moe(
@@ -818,7 +820,7 @@ def fp8_fp4_mega_moe(
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Inference applies route weights after GMM2.
     With mma_type="fp8xfp8" and need_grad=True, pass BF16 input and routed
-    weights. A caller with prepared_weights may use FP32 or BF16 gradient
+    weights (32x32 block quantization by default). A caller with prepared_weights may use FP32 or BF16 gradient
     destinations. Training applies route weights before GMM2 and records
     autograd history on y.
     """

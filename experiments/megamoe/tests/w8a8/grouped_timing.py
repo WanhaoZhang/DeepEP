@@ -88,8 +88,8 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
     from deep_ep_experimental.megamoe import _w8a8
     from experiments.megamoe.tests.w8a8 import training_reference
 
-    # Only these immutable benchmark weights may be prepared once. Activations and
-    # their transposes must still be quantized for every call.
+    # Routed weights use the public preparation API. Only framework/shared
+    # weights may need a timing cache here; activations are quantized per call.
     pointers = {w.untyped_storage().data_ptr() for w in weights}
     cache, weight_views = {}, defaultdict(list)
     priming = True
@@ -177,7 +177,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         hooks = [(_w8a8, "_quantize"), (training_reference, "feature_quant")]
         if hasattr(_w8a8, "_shared_w1_transposed"):
             hooks.append((_w8a8, "_shared_w1_transposed"))
-        if args.weight_quant == "2d":
+        if args.weight_quant == "2d" or not weights:
             hooks = []
         for module, name in hooks:
             stack.enter_context(patch.object(module, name, cached(getattr(module, name))))

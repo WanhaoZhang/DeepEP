@@ -29,8 +29,29 @@ class PreparedW8A8Weight(NamedTuple):
     ready: torch.Event
 
 
+def _block_quant(weight):
+    import torch_npu
+
+    q, scale, scale_t = torch_npu.npu_dynamic_block_mx_quant(
+        weight.contiguous(), dst_type=torch.float8_e4m3fn, round_mode="rint"
+    )
+    return q, scale.view(torch.float8_e8m0fnu), scale_t.view(torch.float8_e8m0fnu)
+
+
+def _weight_directions(source, weight_quant):
+    if weight_quant == "1d":
+        yield _quantize(source)
+        yield _quantize(source.T)
+        return
+    q, scale, scale_t = _block_quant(source)
+    # The same block scale applies to W and W.T. The NPU returns the latter's
+    # expanded scales with the two matrix axes in source order.
+    yield q, scale
+    yield q.T, scale_t.transpose(-3, -2)
+
+
 @torch.no_grad()
-def _prepare_local_weight(weight, stream):
+def _prepare_local_weight(weight, stream, weight_quant):
     experts, rows, cols = weight.shape
 
     def allocate_pair(n, k):
@@ -44,23 +65,24 @@ def _prepare_local_weight(weight, stream):
     weight.record_stream(stream)
     for index in range(experts):
         source = weight[index].to(torch.bfloat16)
-        for matrix, pair in ((source, forward), (source.T, dgrad)):
-            values, scales = _quantize(matrix)
-            pair[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
-            pair[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
+        for dest, (values, scales) in zip((forward, dgrad), _weight_directions(source, weight_quant)):
+            dest[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
+            dest[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
             del values, scales
-        del matrix, source
+        del source
     return PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
 
 
-def prepare_weights(w1, w2):
+def prepare_weights(w1, w2, weight_quant):
+    if weight_quant not in ("2d", "1d"):
+        raise ValueError("weight_quant must be '2d' or '1d'")
     if w1.device != w2.device or any(
         w.ndim != 3 or not w.shape[0] or w.dtype not in (torch.bfloat16, torch.float32)
         or any(size == 0 or size % 64 for size in w.shape[-2:]) for w in (w1, w2)
     ):
         raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
     stream = torch.npu.current_stream(w1.device)
-    return _prepare_local_weight(w1, stream), _prepare_local_weight(w2, stream)
+    return _prepare_local_weight(w1, stream, weight_quant), _prepare_local_weight(w2, stream, weight_quant)
 
 
 def _shared_operand(value):
@@ -164,7 +186,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared=None):
     allocations = _extension()._StreamAllocations()
     if prepared is None:
-        q1, q2 = _quantize(w1), _quantize(w2)
+        q1, q2 = _block_quant(w1)[:2], _block_quant(w2)[:2]
         allocations.remember((*q1, *q2))
     else:
         caller = torch.npu.current_stream(x.device)
@@ -389,7 +411,7 @@ class W8A8Function(torch.autograd.Function):
             if w1 is not None:
                 w1.record_stream(caller)
                 w2.record_stream(caller)
-                weights = (*_quantize(w1.transpose(-1, -2)), *_quantize(w2.transpose(-1, -2)))
+                weights = (*_block_quant(w1.transpose(-1, -2))[:2], *_block_quant(w2.transpose(-1, -2))[:2])
                 ctx.allocations.remember(weights)
             shared = ()
             recompute_shared = sw1 is not None and shared_z is None

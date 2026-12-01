@@ -27,7 +27,7 @@ def fp8_fp4_mega_moe(
     cumulative_local_expert_recv_stats=None,
     recipe=(1, 1, 32), activation="swiglu",
     activation_clamp=None, fast_math=True,
-    *, x=None, timer=None,
+    *, x=None, timer=None, prepared_weights=None,
 ) -> None: ...
 ```
 
@@ -117,8 +117,8 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - W8A8 共享投影默认使用 MXFP8，三个投影分别舍入到 BF16。前向把本地 Gate/Up 投影与路由准备并行，Down 投影与路由输出还原并行。`shared_precision="bf16"` 可选用 BF16 共享投影。
 - 共享专家融合前向时，路由 Wave 按接收容量分配临时区。路由传 MXFP8 X 时，共享投影复用源卡 H 向量化结果；路由传 BF16 X 时，共享投影在源卡量化，路由 GMM1 在专家卡量化。框架执行共享前向时，路由临时区仍按原条件使用 8 槽。
 - 前向融合后，框架可在调用前设置 `sym_buffer.shared_backward`。回调接收本地 X、两份共享权重、保存的 Gate/Up（重算时为 `None`）、dY 和裁剪上限，返回等待函数。等待函数返回共享 dX、dW1、dW2。反向先发起共享回调，框架可将共享计算与 X 重传重叠。算子在启动路由反向 kernel 前调用等待函数，路由 kernel 结束后合并两支 dX。未设置回调时，共享梯度在反向 kernel 内计算。每次前向分别记录其共享回调和路由重传回调。
-- `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向从 BF16 W1、W2 量化出转置方向的权重，分别用于 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。
-- 框架可通过 `prepare_w8a8_weights(W1, W2)` 从本地 FP32/BF16 路由权重生成两个方向的 MXFP8 数据及 scale，并通过 `prepared_weights=` 在同一参数版本的多次调用间复用。两个方向都从同一专家的 BF16 数值独立量化。位置参数 W1/W2 承接梯度，前向、GMM1 重算与反向均直接读取量化数据。更新权重后需重新生成。
+- `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向使用转置布局的 W1、W2，分别计算 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。
+- W8A8 训练的路由权重默认按 `32×32` 块量化，每块共用一个 E8M0 scale。框架可调用 `prepare_w8a8_weights(W1, W2)`，从本地 FP32/BF16 权重的 BF16 数值准备正向和转置布局，反向使用同一份 FP8 值的转置。需要逐行量化时传 `weight_quant="1d"`，正向和转置各自沿 K 每 32 个值量化。将结果作为 `prepared_weights=` 传给 `fp8_fp4_mega_moe`，同一参数版本的多个 microbatch 可复用，优化器更新后重新准备。位置参数 W1/W2 承接梯度。
 
 多机训练时，若 EP rank 按节点连续编号，每台机器在该 EP 组内有相同数量的 rank，构造 `SymmBuffer` 时将 `ranks_per_node` 设为这个数量。例如两机各 8 个 EP rank 时传 8，前向 Dispatch 和反向 Wave 会按节点交错访问源 rank。其他分组布局沿用默认值 0。
 
