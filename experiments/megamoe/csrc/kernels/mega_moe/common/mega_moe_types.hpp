@@ -107,6 +107,7 @@ struct Bf16Params {
 };
 
 struct GMMAddrInfo {
+    __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
     GM_ADDR bGlobal;
     GM_ADDR aScaleGlobal;

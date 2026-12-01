@@ -11,13 +11,10 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 7;
+    module.attr("api_protocol") = 8;
     module.attr("quantized_enabled") = true;
-#ifdef DEEPEP_MEGAMOE_URMA_DY
-    module.attr("urma_dy") = true;
-#endif
-#if defined(DEEPEP_MEGAMOE_URMA_COMBINE) || defined(DEEPEP_MEGAMOE_URMA_DX)
-    module.attr("urma_combine") = true;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
@@ -58,7 +55,7 @@ PYBIND11_MODULE(_C, module)
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
-             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{})
+             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     using deepep::megamoe::W8A8BackwardPlan;
     module.def("w8a8_backward_buffer_size", &deepep::megamoe::w8a8_backward_buffer_size, py::arg("world"),
@@ -73,7 +70,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{});
+             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
@@ -101,8 +98,13 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("max_recv_tokens"), py::arg("swiglu_limit"),
-             py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true)
-        .def("backward", &BF16Plan::backward)
+             py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true,
+             py::arg("shared") = std::vector<torch::Tensor>{})
+        .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
+             py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
+             py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),
+             py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
+             py::arg("source_replay") = false)
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

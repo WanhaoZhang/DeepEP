@@ -12,6 +12,23 @@ __aicore__ inline void PutSpan(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src
     aclshmemx_udma_qp_quiet(peer, qp);
 }
 
+// Forward Dispatch and Combine interleave on the same AIV and QP. Use the
+// scalar WQE writer for both. Drain the peer's writes before releasing its rows.
+template <class DestinationRow>
+__aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t rows, uint32_t rowBytes,
+                                      int peer, uint32_t qp, DestinationRow destinationRow)
+{
+    for (uint32_t first = 0; first < rows;) {
+        const uint64_t target = destinationRow(first);
+        uint32_t end = first + 1;
+        while (end < rows && destinationRow(end) == target + end - first) ++end;
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S>(dst + target * rowBytes, src + uint64_t(first) * rowBytes,
+                                                  nullptr, (end - first) * rowBytes, peer, qp);
+        first = end;
+    }
+    aclshmemx_udma_qp_quiet(peer, qp);
+}
+
 template <class DestinationRow>
 __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t rows,
                                       uint32_t rowBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,

@@ -58,7 +58,7 @@
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_combine_send.hpp"
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 
@@ -577,16 +577,18 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
     startBlockIdx = (startBlockIdx + coreLoops) % gmm2Params.blockNum;
 }
 
-// The caller must retire dZ/Hp producers and dW2 readers before dX overwrites dO.
+// The caller owns dxBase until all senders have consumed this row interval.
+// Saved mode reuses dO after dW2. Recompute mode supplies a separate GM slot.
 template <class WeightLayout>
 __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true>& mm,
                                          const MegaMoeImpl::Bf16Params& params,
                                          const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                          const MegaMoeImpl::Bf16GMMAddrInfo& addr, GM_ADDR dxBase,
-                                         uint32_t& startBlockIdx, uint32_t expertIdx, __gm__ int32_t* dxReady)
+                                         uint32_t& startBlockIdx, uint32_t expertIdx, __gm__ int32_t* dxReady,
+                                         uint32_t rowBase = 0, uint32_t generation = 1)
 {
     if (addr.timer != nullptr) {
-        addr.timer->SetSlice(expertIdx, 0, Get<M_VALUE>(problemShape));
+        addr.timer->SetSlice(expertIdx, rowBase, Get<M_VALUE>(problemShape));
         addr.timer->SetTaskContext(-1);
     }
 
@@ -599,7 +601,7 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     } else if (mm.subBlockIdx == 0) {
         {
             MegaMoeTrainTimerWaitScope timerWait(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT);
-            while (AscendC::ReadGmByPassDCache(dxReady) < static_cast<int32_t>(mm.blockNum)) {
+            while (AscendC::ReadGmByPassDCache(dxReady) < static_cast<int32_t>(generation * mm.blockNum)) {
             }
         }
     }
@@ -613,12 +615,12 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
     const uint32_t first = (mm.blockIdx < startBlockIdx ? mm.blockIdx + mm.blockNum : mm.blockIdx) - startBlockIdx;
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (mm.subBlockIdx == 0 && mm.blockNum <= 32U) {
-            // The existing dxReady fence above covers the complete expert GM output.
+        if (mm.subBlockIdx == 0) {
+            // All N tiles in this interval have reached GM.
             const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
-            MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx, band.start,
+            MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx, rowBase + band.start,
                                                 band.count);
             const auto experts = params.tilingData->expertPerRank;
             const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
@@ -626,12 +628,12 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
             auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
             const uint32_t rowBytes = n * sizeof(bfloat16_t);
             MegaMoeBF16Impl::VisitCanonicalPeerRows(
-                prefix, params.tilingData->epWorldSize, experts, expertIdx, band.start, band.start + band.count,
+                prefix, params.tilingData->epWorldSize, experts, expertIdx, rowBase + band.start, rowBase + band.start + band.count,
                 [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
                     const uint64_t dstRow =
                         uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;
                     const auto dst = params.peermemInfo.ptrD + dstRow * rowBytes;
-                    const auto src = dxBase + uint64_t(row) * rowBytes;
+                    const auto src = dxBase + uint64_t(row - rowBase) * rowBytes;
                     if (peer == params.tilingData->rankId)
                         MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
                                                     mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
@@ -652,7 +654,7 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
         MegaMoeTrainTimerTileScope timerTile(
             (g_coreType == AscendC::AIC || mm.subBlockIdx == 0) ? addr.timer : nullptr,
             g_coreType == AscendC::AIC ? MegaMoeTrainTimer::AIC_BW_DX : MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
-            row, col, shape.m(), shape.n(), shape.k(), L1_TILE_M, L1_TILE_N, 2U);
+            rowBase + row, col, shape.m(), shape.n(), shape.k(), L1_TILE_M, L1_TILE_N, 2U);
 
         if constexpr (g_coreType == AscendC::AIC) {
             auto tileA = tla::GetTile(tensorA, tla::MakeCoord(row, depth), tla::MakeShape(shape.m(), shape.k()));

@@ -10,7 +10,8 @@ namespace MegaMoeUrma {
 // returns a token index in that peer's symmetric payload. The caller owns the
 // (peer, qp) queue and supplies 64 * RowsPerBatch bytes of WQE scratch and a
 // free event ID. RowsPerBatch must be smaller than the configured SQ depth.
-template <uint32_t RowsPerBatch, class SourceRow>
+// When paired data and scale reads use the same peer/QP, the scale pass drains both.
+template <uint32_t RowsPerBatch, bool WaitForCompletion = true, class SourceRow>
 __aicore__ inline void GetIndexedRows(__gm__ uint8_t* destination, __gm__ uint8_t* symmetricSource, uint32_t rows,
                                       uint32_t rowBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
                                       uint32_t eventId, SourceRow sourceRow)
@@ -36,7 +37,9 @@ __aicore__ inline void GetIndexedRows(__gm__ uint8_t* destination, __gm__ uint8_
     }
     // Local GET completion. The stage publishes its existing ready flag after
     // completing any local conversion (MXFP8 data and scale for W8A8 dHp).
-    if (rows != 0) aclshmemx_udma_qp_quiet(peer, qp);
+    if constexpr (WaitForCompletion) {
+        if (rows != 0) aclshmemx_udma_qp_quiet(peer, qp);
+    }
 }
 
 }  // namespace MegaMoeUrma

@@ -28,6 +28,11 @@ struct WorkspaceInfo {
     GM_ADDR expertRevTokenNumsPtr;
     GM_ADDR metaInfoPtr;
     GM_ADDR savedDispatchBf16Ptr{nullptr};
+    GM_ADDR dispatchStaging{nullptr};
+    uint32_t trainingRank{0};
+    GM_ADDR combineRowsReady{nullptr};
+    GM_ADDR savedDispatchFp8Ptr{nullptr};
+    GM_ADDR savedDispatchScalePtr{nullptr};
     GM_ADDR savedRoutesPtr{nullptr};
     GM_ADDR savedGateUpPtr{nullptr};
     uint64_t savedPlaneRows = 0;

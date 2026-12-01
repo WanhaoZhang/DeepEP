@@ -31,8 +31,12 @@ def buffer(monkeypatch):
         def prepare(self, *args):
             self.spec = args
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
+        def forward(
+            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True, shared=()
+        ):
             calls.append((p.dtype, mode, self.before, limit))
+            if shared:
+                shared[3].fill_(7)
             out.copy_(x)
             return SimpleNamespace(
                 y=out,
@@ -42,8 +46,17 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
+        def backward(
+            self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
+            shared=(), recompute_shared=False, source_replay=False,
+        ):
             assert mode == self.spec[-2]
+            self.replay_source = dispatch if source_replay else None
+            if shared:
+                if not recompute_shared:
+                    assert shared[3].eq(7).all()
+                shared[4].fill_(5)
+                shared[5].fill_(6)
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -59,6 +72,9 @@ def buffer(monkeypatch):
     b._lock = threading.Lock()
     b.group = SimpleNamespace(size=lambda: 2)
     b.num_experts = 4
+    b.num_shared_experts = 0
+    b.save_shared_gate_up = True
+    b.shared_backward = None
     b.num_max_tokens_per_rank = 3
     b.num_topk = 2
     b.hidden = 8
@@ -95,6 +111,20 @@ def call(b, w1, w2, **kwargs):
     y = torch.empty(3, 8, dtype=torch.bfloat16)
     assert api.bf16_mega_moe(y, w1, w2, b, **kwargs) is None
     return y
+
+
+@pytest.mark.parametrize("save_gate_up", [False, True])
+def test_shared_weights_receive_gradients(buffer, save_gate_up):
+    b, _, _ = buffer
+    b.num_shared_experts = 1
+    b.save_shared_gate_up = save_gate_up
+    w1, w2 = inputs(b)[-2:]
+    a = torch.ones(1, 128, b.hidden, dtype=torch.bfloat16, requires_grad=True)
+    down = torch.ones(1, b.hidden, 64, dtype=torch.bfloat16, requires_grad=True)
+    y = torch.empty_like(b.x)
+    api.bf16_mega_moe(y, w1, w2, b, a, down)
+    da, db = torch.autograd.grad(y.sum(), (a, down))
+    assert da.eq(5).all() and db.eq(6).all()
 
 
 def test_public_signature_and_export():
@@ -162,11 +192,10 @@ def test_queued_graphs_snapshot_plan_dtype_and_save_type(buffer):
 
 
 def test_external_dispatch_is_bound_per_microbatch(buffer):
-    b, _, _ = buffer
+    b, _, plans = buffer
     b.save_dispatched_x = False
-    _, _, w1, w2 = inputs(b)
-    with pytest.raises(ValueError, match="dispatch_rebuilder"):
-        call(b, w1, w2)
+    x, _, w1, w2 = inputs(b)
+    internal = call(b, w1, w2)
 
     seen = []
 
@@ -183,6 +212,9 @@ def test_external_dispatch_is_bound_per_microbatch(buffer):
     second.sum().backward()
     first.sum().backward()
     assert seen == [2, 1]
+    b.x = torch.zeros_like(x)
+    internal.sum().backward()
+    assert plans[0].replay_source.data_ptr() == x.data_ptr()
 
 
 def test_destroy_releases_prepared_bf16_plan_and_inputs(buffer):
@@ -285,8 +317,8 @@ def test_invalid_output_rejected_before_launch(buffer, kind):
 @pytest.mark.parametrize(
     "kwargs,error",
     [
-        ({"shared_l1_weights": torch.ones(1)}, NotImplementedError),
-        ({"shared_l2_weights": torch.ones(1)}, NotImplementedError),
+        ({"shared_l1_weights": torch.ones(1)}, ValueError),
+        ({"shared_l2_weights": torch.ones(1)}, ValueError),
         ({"activation": "relu"}, NotImplementedError),
         ({"fast_math": False}, NotImplementedError),
         ({"activation_clamp": float("nan")}, ValueError),

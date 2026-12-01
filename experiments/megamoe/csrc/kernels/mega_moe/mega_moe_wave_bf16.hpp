@@ -16,8 +16,9 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_combine_send.hpp"
-#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_combine.hpp"
+#include "../mega_moe_urma/mega_moe_dispatch.hpp"
 #endif
 #include "tla/layout.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16.hpp"
@@ -634,45 +635,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
-    const int64_t totalRoutes = static_cast<int64_t>(m_) * topK_;
-    const int64_t routesPerCore = Ops::Base::CeilDiv(totalRoutes, static_cast<int64_t>(blockAivNum_));
-    const int64_t indexBase = static_cast<int64_t>(aivCoreIdx_) * routesPerCore;
-    const int64_t elements = indexBase >= totalRoutes                  ? 0
-                             : indexBase + routesPerCore > totalRoutes ? totalRoutes - indexBase
-                                                                       : routesPerCore;
-    if (elements == 0) {
-        return;
-    }
-
-    // Do not publish the permutation with SIMT scalar stores.  A peer may
-    // observe the following count notification before those cached stores
-    // have become visible to its MTE2 reader.  Gather each core's contiguous
-    // span into UB and publish it with MTE3 instead, matching the established
-    // GM -> UB -> GM visibility model used by the normal Dispatch payload.
-    GlobalTensor<int32_t> expandedRowIdx;
-    expandedRowIdx.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdx));
-    GlobalTensor<TopkWeightBitsT> topkWeights;
-    topkWeights.SetGlobalBuffer(reinterpret_cast<__gm__ TopkWeightBitsT*>(params_.probsGmAddr));
-    GlobalTensor<TopkWeightBitsT> routedTopkWeights;
-    routedTopkWeights.SetGlobalBuffer(
-        reinterpret_cast<__gm__ TopkWeightBitsT*>(params_.peermemInfo.ptrRoutedTopkWeights));
-    LocalTensor<TopkWeightBitsT> buffer = TopkWeightCopyBuf_.Get<TopkWeightBitsT>();
-
-    const int64_t processCount = Ops::Base::CeilDiv(elements, static_cast<int64_t>(TOPK_WEIGHT_COPY_ELEMENTS));
-    for (int64_t processIndex = 0; processIndex < processCount; ++processIndex) {
-        const int64_t chunkOffset = processIndex * TOPK_WEIGHT_COPY_ELEMENTS;
-        const int64_t chunkElements =
-            chunkOffset + TOPK_WEIGHT_COPY_ELEMENTS > elements ? elements - chunkOffset : TOPK_WEIGHT_COPY_ELEMENTS;
-        for (int64_t index = 0; index < chunkElements; ++index) {
-            const int64_t sortedRow = indexBase + chunkOffset + index;
-            const int32_t originalRoute = expandedRowIdx.GetValue(sortedRow);
-            buffer.SetValue(index, topkWeights.GetValue(originalRoute));
-        }
-        SyncFunc<AscendC::HardEvent::S_MTE3>();
-        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(chunkElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
-        DataCopyPad(routedTopkWeights[indexBase + chunkOffset], buffer, copyParams);
-        SyncFunc<AscendC::HardEvent::MTE3_S>();
-    }
+    MegaMoeBF16Routing::GatherTopkWeightsFallback(params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
+                                                 params_.peermemInfo.ptrRoutedTopkWeights, uint64_t(m_) * topK_,
+                                                 aivCoreIdx_, blockAivNum_, TopkWeightCopyBuf_.Get<TopkWeightBitsT>(),
+                                                 TOPK_WEIGHT_COPY_ELEMENTS);
 }
 
 template <typename TopkWeightT>
@@ -849,6 +815,28 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     if (params_.workspaceInfo.ptrA) {
         savedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.workspaceInfo.ptrA) + savedRow * k_);
     }
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_) {
+        GM_ADDR dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
+        auto* symmetric = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, params_.peermemInfo.payloadOffset);
+        auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(x0.GetPhyAddr());
+        Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            MegaMoeUrma::GetIndexedRows<8>(dst + uint64_t(first) * k_ * 2, symmetric, count, k_ * 2,
+                source, blockIdx_, wqe, EVENT_ID3,
+                [&](uint32_t i) __aicore__ -> uint32_t { return uint32_t(indices.GetValue(i)) / topK_; });
+        });
+        if (params_.workspaceInfo.ptrA)
+            MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrA + savedRow * k_ * 2, dst,
+                uint64_t(rows) * k_ * 2, 0, 1, x0.template ReinterpretCast<uint8_t>());
+        if (waveWeights_) {
+            auto* src = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT),
+                src, nullptr, rows * sizeof(TopkWeightT), source, blockIdx_);
+            aclshmemx_udma_qp_quiet(source, blockIdx_);
+        }
+        return;
+    }
+#endif
     targetX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -1112,8 +1100,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
             input.SetGlobalBuffer(sliceOutput + (packedRow - slice.packed) * k_);
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t returnOffset = params_.peermemInfo.ptrD - params_.peermemInfo.ptrBase;
-#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
-            if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_ && blockNum_ <= 32U) {
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_) {
                 const auto dst = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, returnOffset);
                 const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
                 MegaMoeUrma::PutSpan(dst + remoteRow * rowBytes,

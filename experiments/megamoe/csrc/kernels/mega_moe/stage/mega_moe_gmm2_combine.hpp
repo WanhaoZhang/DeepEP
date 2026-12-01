@@ -31,7 +31,7 @@
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
-#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 
@@ -454,10 +454,10 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
     uint64_t gmRemoteBaseOffset =
         static_cast<uint64_t>(params.peermemInfo.combineSendPtr - params.peermemInfo.rankSyncInWorldPtr);
     uint32_t rowBufferCount = bufferConfig.rowBufferCount;
-#ifdef DEEPEP_MEGAMOE_URMA_COMBINE
+#ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
-        // AIV1 owns the block's QP. The second sender in the all-AIV tail keeps the row ring.
-        if (params.workspaceInfo.savedRoutesPtr && GetSubBlockIdx() == 1U && GetBlockNum() <= 32U) {
+        // Training assigns the complete row band to the paired AIV1.
+        if (params.workspaceInfo.savedRoutesPtr && GetSubBlockIdx() == 1U) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
@@ -480,12 +480,9 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                 while (end < tokenCount &&
                        CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
                     ++end;
-                // The WQE staging buffer borrows the first 512 bytes of the drained row ring.
                 DrainCombineRowBuffers(rowSequence, rowBufferCount);
-                MegaMoeUrma::PutIndexedRows(dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
-                                            route.dstRankId, GetBlockIdx() / GetTaskRation(),
-                                            reinterpret_cast<__ubuf__ uint8_t*>(scratch.rowBufferTensor.GetPhyAddr()),
-                                            EVENT_ID3, [&](uint32_t j) __aicore__ {
+                MegaMoeUrma::PutForwardRows(dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
+                                            route.dstRankId, GetBlockIdx() / GetTaskRation(), [&](uint32_t j) __aicore__ {
                                                 return CombineImpl::GetCombineDstRowIndex(
                                                     CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                                             });
@@ -634,6 +631,12 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (gmmAddrInfo.combineRowsReady) {
+                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + mLoc / L1_TILE_M_256 * INT_CACHELINE, int32_t(1));
+                continue;
+            }
+#endif
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(mLoc, groupSyncSlotLayout, gmmAddrInfo.gmm2CombineSyncCounter);
@@ -815,7 +818,7 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
                 gmTileSequence);
         }
     } else if constexpr (NotifyCombineTileReady) {
-        if (GetSubBlockIdx() == 1U) {
+        if (GetSubBlockIdx() == 1U && !gmmAddrInfo.combineRowsReady) {
             using MakeLayoutC = typename KernelConfig::MakeLayoutC;
             CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
                                                      *gmTileSequence, config, startLoopIdx, tileNum);

@@ -39,7 +39,7 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, bool megamoe_urma_dy)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, uint32_t megamoe_udma_qps)
 {
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
@@ -92,7 +92,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     // MPI_Init/Finalize when the application has not initialized MPI itself.
     attr.comm_args = mpi ? nullptr : &uid;
     attr.option_attr.data_op_engine_type =
-        (udma || megamoe_urma_dy) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
+        (udma || megamoe_udma_qps) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
                                   : ACLSHMEM_DATA_OP_MTE;
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
@@ -109,16 +109,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_urma_dy;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_udma_qps;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
     bool runtime_started = false;
     try {
-        if (megamoe_urma_dy) {
+        if (megamoe_udma_qps) {
             // Each Dispatch producer owns its QP across all peers, including shared Clos queues.
             attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 32), "aclshmemx_set_qp_num");
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, megamoe_udma_qps), "aclshmemx_set_qp_num");
         }
         if (udma && first) {
             // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.

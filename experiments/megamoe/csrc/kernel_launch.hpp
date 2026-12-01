@@ -20,7 +20,7 @@ extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t u
                                                   uint8_t* x, uint8_t* ids, uint8_t* p, uint8_t* w1, uint8_t* w2,
                                                   uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts,
                                                   uint8_t* workspace, uint8_t* dispatch, uint8_t* scales,
-                                                  uint8_t* routes, uint8_t* gate_up, const uint8_t* tiling_host,
+                                                  uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
                                                   uint64_t ffts_addr, uint8_t* timer,
                                                   const MegaMoeImpl::SharedBF16Args* shared);
 

@@ -27,7 +27,7 @@ def arguments():
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--dispatched-x-save-type", choices=("bf16", "mxfp8"), default="bf16")
+    parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     parser.add_argument("--shared-expert", choices=("off", "fused", "separate"), default="off")
     parser.add_argument("--shared-precision", choices=("mxfp8", "bf16"), default="mxfp8")
     parser.add_argument("--shared-backward", choices=("fused", "framework"), default="framework")
@@ -39,7 +39,7 @@ def arguments():
     )
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
-        "--framework-rebuild", action="store_true", help="Rebuild canonical BF16 X and p with the framework callback"
+        "--framework-rebuild", action="store_true", help="Rebuild X and p in the selected wire format with the framework callback"
     )
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
     parser.add_argument("--max-recv-tokens", type=int)
@@ -164,12 +164,12 @@ def main():
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
-            dispatched_x_save_type=args.dispatched_x_save_type,
+            dispatch_bf16=args.dispatch_bf16,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
             replay_stream = torch.npu.Stream()
-            rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank)
+            rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)
 
         def activate(gate, up):
             import torch_npu
@@ -301,7 +301,7 @@ def main():
                 rank * args.expert_per_rank,
                 args.save_gmm1_output,
                 args.swiglu_limit,
-                x_wire="bf16",
+                x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
             )
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()

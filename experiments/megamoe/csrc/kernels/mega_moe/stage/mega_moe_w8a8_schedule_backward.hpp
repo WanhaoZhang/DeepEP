@@ -225,8 +225,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         cubeGemm->Run(MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
                       job);
-#ifdef DEEPEP_MEGAMOE_URMA_DX
-        if (backward && GetBlockNum() <= 32U) {
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if (backward) {
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
             // The second word in each zeroed M-block cache line counts completed dX columns.
@@ -243,8 +243,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
 __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& expert, uint32_t& sequence, bool wait)
 {
     const uint32_t worker = VCore() / 2;
-#ifdef DEEPEP_MEGAMOE_URMA_DX
-    if (GetBlockNum() <= 32U) {
+#ifdef DEEPEP_MEGAMOE_UDMA
+    {
         while (expert < a.experts) {
             const uint32_t row = sequence * 256, m = Rows(expert);
             if (row >= m) {
@@ -486,7 +486,10 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
             WaitFlagValue(DISPATCH_ROW_READY, e, row / 256, rows);
         }
     }
-    TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
+    if (a.dispatchBf16)
+        TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
+    else
+        RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
     // dW2 also consumes Hp, and dX will overwrite the dHp input after publication.
     WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
@@ -616,7 +619,7 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
         WaitWorkers(DISPATCH_EXPERT_DONE, e, workers);
     }
 
-    if (a.replayRows) {
+    if (a.replayRows && a.dispatchBf16) {
         TokenQuantRange(a.replayRows, a.xt, a.sxt, a.hidden, worker, workers, e);
     } else if (!a.tokenXProvided) {
         // Original three-tensor callback supplies only H-axis X.
@@ -673,7 +676,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 {
     const bool shared = a.shared.w1 != 0;
     const bool overlapRoutedDhp = shared && a.shared.mxDy.data && a.replaySourceX && a.saveMode == kSaveMxFp8;
-    const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !shared;
+    const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         Zero(a.pipeline, (flags + (shared ? 3 * GetBlockNum() : 0)) * 64);
@@ -691,17 +694,17 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint32_t worker = VCore() / 2;
         // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
         if (overlapRoutedDhp && VCore() % 2) DispatchTiles();
-        if (!shared || VCore() % 2) {
-            if (!overlapRoutedDhp && (a.replaySourceX || (a.replayRows && a.saveMode == kSaveNone))) {
-                PrepareRawRows(shared ? worker : VCore(), shared ? GetBlockNum() : VCores());
+        if (VCore() % 2) {
+            if (!overlapRoutedDhp && (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
+                PrepareRawRows(worker, GetBlockNum());
             }
             if (shared && !overlapRoutedDhp) PublishFlag(REPLAY_READY, 0, worker, 1);
-        } else {
+        } else if (shared) {
             PrepareSharedGradientInputs();
         }
         if (!shared && !startFromSavedX) VectorPublish();
         if (!overlapRoutedDhp && VCore() % 2) DispatchTiles();
-        if (shared && a.replayRows && !overlapRoutedDhp) WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp) WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp);
         if (OwnsDxCombine()) {
@@ -760,7 +763,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         cubeGemm = &routedGemm;
         if (!shared)
             CubeWait();
-        else if (a.replayRows && a.saveMode == kSaveNone)
+        else if ((a.replayRows || a.replaySourceX) && a.saveMode == kSaveNone)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.

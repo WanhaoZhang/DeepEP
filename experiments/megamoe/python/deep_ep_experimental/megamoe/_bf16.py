@@ -100,8 +100,23 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     if b.gmm1_save_type not in ("bf16", "mxfp8", "none"):
         raise ValueError("gmm1_save_type must be bf16, mxfp8 or none")
     integer("max_recv_tokens", b.max_recv_tokens, 1, (1 << 31) - 1)
-    if shared_w1 is not None or shared_w2 is not None:
-        raise NotImplementedError("BF16 shared experts are not implemented")
+    shared = ()
+    if b.num_shared_experts:
+        if not all(isinstance(t, torch.Tensor) for t in (shared_w1, shared_w2)):
+            raise ValueError("BF16 shared forward requires both shared weights")
+        if shared_w2.ndim != 3:
+            raise ValueError("Expected shared W2 [1,H,F_shared]")
+        f_shared = shared_w2.shape[2]
+        if (
+            f_shared < 64
+            or f_shared % 64
+            or shared_w2.shape != (1, b.hidden, f_shared)
+            or shared_w1.shape != (1, 2 * f_shared, b.hidden)
+        ):
+            raise ValueError("Expected shared W1 [1,2F_shared,H] and W2 [1,H,F_shared], F_shared a multiple of 64")
+        shared = (shared_w1, shared_w2)
+    elif shared_w1 is not None or shared_w2 is not None:
+        raise ValueError("Set num_shared_experts=1 when providing shared weights")
     if activation != "swiglu" or fast_math is not True:
         raise NotImplementedError("BF16 supports SwiGLU and the default math configuration")
     limit = 0.0 if clamp is None else float(clamp)
@@ -121,9 +136,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     legacy = tuple(w1.shape) == (e, h, 2 * f) and tuple(w2.shape) == (e, f, h)
     if not (canonical or legacy):
         raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
-    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2)):
+    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2, *shared)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
-    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2)):
+    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared)):
         raise ValueError("y must not overlap BF16 inputs")
     if stats is not None:
         if (
@@ -133,9 +148,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y)):
+        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y, *shared)):
             raise ValueError("Cumulative stats must not overlap inputs or output")
-    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2))
+    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
     mode = b.gmm1_save_type if gradients else "none"
@@ -146,12 +161,13 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
         caller = runtime.use_caller_stream()
         plan = prepare_plan(b, bs, limit, mode)
         if gradients:
-            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y)
+            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y, *shared)
         else:
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:
                 capture.claim()
-            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False)
+            extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared else ()
+            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra)
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

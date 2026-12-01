@@ -4,7 +4,7 @@
 // packedY retains all tiles until the invocation's communication drain.
 #pragma once
 
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
 __aicore__ inline void FusedTrain::SendDxRows(uint32_t start, uint32_t rows)
 {
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);

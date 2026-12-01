@@ -320,4 +320,71 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
         Matmul<Row, Row>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
     }
 }
+template <class Publish, class Fetch>
+__aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
+{
+    if constexpr (g_coreType == AIC) {
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
+        Catlass::Arch::Resource<Arch> resource;
+        BackwardInputs(s, resource);
+    } else {
+        publish();
+    }
+    Fence();
+    if constexpr (g_coreType == AIV) {
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
+        Activation<true>(s);
+    }
+    Fence();
+    if constexpr (g_coreType == AIC) {
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
+        Catlass::Arch::Resource<Arch> resource;
+        BackwardGradients(s, resource);
+    } else {
+        fetch();
+    }
+    Fence();
+}
+
+template <bool Backward>
+__aicore__ inline void AddToRouted(const SharedBF16Args& s, GM_ADDR routed, MegaMoeTrainTimerDevice* capture)
+{
+    Fence();
+    if constexpr (g_coreType == AIV) {
+        MegaMoeTrainTimerFixedScope timer(capture, Backward ? MegaMoeTrainTimer::AIV_BW_SHARED_ADD
+                                                            : MegaMoeTrainTimer::AIV_SHARED_ADD);
+        constexpr uint32_t width = 4096;
+        LocalTensor<bfloat16_t> a{TPosition::VECIN, 0, width}, b{TPosition::VECIN, 8192, width};
+        LocalTensor<float> sum{TPosition::VECCALC, 16384, width}, tmp{TPosition::VECCALC, 32768, width};
+        auto y = Plane(reinterpret_cast<uint64_t>(routed));
+        const uint64_t size = uint64_t(s.m) * s.h;
+        for (uint64_t i = uint64_t(GetBlockIdx()) * width; i < size; i += uint64_t(2 * GetBlockNum()) * width) {
+            const uint32_t n = size - i < width ? size - i : width;
+            DataCopy(a, Plane(Backward ? s.dxGate : s.output)[i], n);
+            if constexpr (Backward) DataCopy(b, Plane(s.dxUp)[i], n);
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            Cast(sum, a, RoundMode::CAST_NONE, n);
+            if constexpr (Backward) {
+                Cast(tmp, b, RoundMode::CAST_NONE, n);
+                PipeBarrier<PIPE_V>();
+                Add(sum, sum, tmp, n);
+                PipeBarrier<PIPE_V>();
+                Cast(a, sum, RoundMode::CAST_RINT, n);
+                PipeBarrier<PIPE_V>();
+                Cast(sum, a, RoundMode::CAST_NONE, n);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
+            }
+            DataCopy(b, y[i], n);
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            Cast(tmp, b, RoundMode::CAST_NONE, n);
+            PipeBarrier<PIPE_V>();
+            Add(sum, tmp, sum, n);
+            PipeBarrier<PIPE_V>();
+            Cast(a, sum, RoundMode::CAST_RINT, n);
+            MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+            DataCopy(y[i], a, n);
+            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID0>();
+        }
+    }
+}
 }  // namespace MegaMoeSharedBF16

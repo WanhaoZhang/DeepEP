@@ -55,7 +55,7 @@ public:
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
-                                      const std::vector<torch::Tensor>& shared);
+                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16);
 
     int64_t workspace_bytes() const
     {
@@ -88,7 +88,7 @@ public:
         torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
-        bool source_replay, const std::vector<torch::Tensor>& token_pair);
+        bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16);
 
 private:
     PlatformInfo platform_;
@@ -149,12 +149,15 @@ public:
 
     ForwardResult forward(torch::Tensor out, torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_weights,
                           torch::Tensor weight1, torch::Tensor weight2, int64_t max_recv_tokens, double swiglu_limit,
-                          const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true);
+                          const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true,
+                          const std::vector<torch::Tensor>& shared = {});
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
                             torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
-                            const std::string& save_gmm1_output, bool capture_timer);
+                            const std::string& save_gmm1_output, bool capture_timer,
+                            const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
+                            bool source_replay = false);
 
 private:
     struct WeightLayout {

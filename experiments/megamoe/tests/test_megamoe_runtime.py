@@ -27,6 +27,8 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "w8a8-training",
         "w8a8-urma",
         "bf16-urma",
+        "bf16-urma-28",
+        "w8a8-urma-36",
         "urma-mismatch",
     ],
 )
@@ -36,8 +38,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
     created = []
 
-    def create(*args, bf16=False, urma_dy=False):
-        created.append((*args, bf16, urma_dy))
+    def create(*args, bf16=False, udma_qps=0):
+        created.append((*args, bf16, udma_qps))
         return SimpleNamespace(close=lambda: None)
 
     def core_runtime(*args):
@@ -103,19 +105,20 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "bf16-debug-mismatch": "debug_collectives",
         "urma-mismatch": "runtime engines",
     }
-    bf16 = case in ("bf16", "bf16-urma", "bf16-debug-mismatch")
-    w8a8 = case in ("w8a8-training", "w8a8-urma")
-    urma = case in ("w8a8-urma", "bf16-urma")
+    bf16 = case.startswith("bf16")
+    w8a8 = case.startswith("w8a8")
+    qps = {"bf16-urma-28": 28, "bf16-urma": 32, "w8a8-urma": 32, "w8a8-urma-36": 36}.get(case, 0)
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
             _MegaRuntime(group, 2 << 20, bf16=bf16)
         assert not created
     else:
-        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16, w8a8_training=w8a8, urma_dy=urma)
+        capacity = (1 << 30) + (2 << 20) if w8a8 else 2 << 20
+        runtime = _MegaRuntime(group, capacity, bf16=bf16, w8a8_training=w8a8, udma_qps=qps)
         try:
             assert len(created) == 1
-            assert created[0][:3] == (0, 2, 2 << 20)
-            assert created[0][-2:] == (bf16, urma)
+            assert created[0][:3] == (0, 2, capacity)
+            assert created[0][-2:] == (bf16 or w8a8, qps)
             assert (runtime.stream is caller) == (bf16 or w8a8)
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):

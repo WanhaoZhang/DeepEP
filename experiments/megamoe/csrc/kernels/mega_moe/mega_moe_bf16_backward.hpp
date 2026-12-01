@@ -47,7 +47,8 @@
 #include "common/mega_moe_utils.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
-#ifdef DEEPEP_MEGAMOE_URMA_DY
+#include "stage/mega_moe_topk_weight_gather.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_dispatch.hpp"
 #endif
 #include "common/mega_moe_bf16_peer_row_view.hpp"
@@ -89,6 +90,8 @@ public:
                                 GM_ADDR trainingSavedState, GM_ADDR dispatchOutput, GM_ADDR backwardWorkspace,
                                 MegaMoeBf16TilingData* tilingData);
     __aicore__ inline void Process();
+    __aicore__ inline void PublishReplay();
+    __aicore__ inline void FetchReplay();
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -160,6 +163,25 @@ private:
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    __aicore__ inline void FindDxSlotReaders(uint64_t slotBytes, uint32_t (&last)[2])
+    {
+        MegaMoeBF16Impl::PreparedExpertCursor cursor;
+        for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
+            const uint64_t begin = cursor.consumedRows * n_;
+            uint32_t rows, ordinal;
+            if (!cursor.Next(groupList_.GetValue(expert), groupListType_, maxOutputSize_, rows, ordinal)) continue;
+            const uint64_t end = cursor.consumedRows * n_;  // BF16, n_/2 columns per plane
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                const uint64_t start = reinterpret_cast<uint64_t>(bwWs_.ptrDX) + slot * slotBytes;
+                const uint64_t gate = reinterpret_cast<uint64_t>(bwWs_.ptrRecomputeGate);
+                const uint64_t up = reinterpret_cast<uint64_t>(bwWs_.ptrRecomputeUp);
+                if ((start < gate + end && gate + begin < start + slotBytes) ||
+                    (start < up + end && up + begin < start + slotBytes)) last[slot] = expert;
+            }
+        }
+    }
+#endif
     __aicore__ inline void UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo, uint32_t phase, uint32_t expertIdx,
                                               int64_t rowBase = -1);
     __aicore__ inline void UnpermuteBackward();
@@ -428,8 +450,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     const uint32_t ringBytes = 2U * cols * sizeof(QuantOutType);
     auto slots = StageUb(ringBytes);
     LocalTensor<int32_t> indices{TPosition::VECIN, BW_STAGE_BASE_BYTES + ringBytes, Bf16Route::kIndexBatch};
-#ifdef DEEPEP_MEGAMOE_URMA_DY
-    if (source != rankId_ && blockNum_ <= 32) {
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if (source != rankId_) {
         // The remote path borrows the two MTE slots only after any prior local transfer has drained.
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -963,7 +985,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
         uint32_t startBlockIdx = 0;
         vecSetSyncCom_ = 0;
         gmm2PingPongIdx_ = 0;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> gmm1Params;
+        auto* ready = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady);
+        uint32_t generation = 0;
+        const bool expertReady = MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
+        const uint64_t slotBytes = uint64_t(bwWs_.dxBandRows) * k_ * sizeof(bfloat16_t);
+        uint32_t lastReader[2]{};
+        int32_t completedExpert = -1;
+        if constexpr (g_coreType == AscendC::AIC) {
+            if (expertReady) FindDxSlotReaders(slotBytes, lastReader);
+        }
+#else
         BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, false> gmm1Params;
+#endif
         cumMRows_ = 0;
         preOffset_ = 0;
         // P2 GEMM produces packed dX: canonical dZ @ W1 is
@@ -976,9 +1011,39 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
                 continue;
             }
             UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_GMM1GRAD, expertIdx);
-            // mLoc is expert-relative; keep Combine's slice offset at zero.
+#ifdef DEEPEP_MEGAMOE_UDMA
+            const uint32_t rows = Get<M_VALUE>(problemShape_);
+            auto chunk = problemShape_;
+            const auto dz = gmmAddrInfo.aGlobal;
+            for (uint32_t row = 0; row < rows; row += bwWs_.dxBandRows, ++generation) {
+                const uint32_t slot = generation % 2;
+                const uint32_t epoch = generation / 2;
+                auto* flags = ready + slot * 2;
+                if constexpr (g_coreType == AscendC::AIC) {
+                    // Every AIV publishes in expert order after its last activation read and dZ store.
+                    const uint32_t needed = generation < 2 && lastReader[slot] > expertIdx ? lastReader[slot] : expertIdx;
+                    if (expertReady && static_cast<int32_t>(needed) > completedExpert) {
+                        auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady);
+                        WaitUntilGmFlagAtLeast(dzReady + needed * INT_CACHELINE, 2 * blockNum_);
+                        completedExpert = static_cast<int32_t>(needed);
+                    }
+                    WaitUntilGmFlagAtLeast(flags + 1, static_cast<int32_t>(epoch * blockNum_));
+                }
+                Get<M_VALUE>(chunk) = Min(rows - row, bwWs_.dxBandRows);
+                gmmAddrInfo.aGlobal = dz + uint64_t(row) * n_ * sizeof(bfloat16_t);
+                GMM1GradCombineGM(gmm1Params, params_, chunk, gmmAddrInfo, bwWs_.ptrDX + slot * slotBytes,
+                                  startBlockIdx, expertIdx, flags, row, epoch + 1);
+                if constexpr (g_coreType == AscendC::AIV) {
+                    if (subBlockIdx_ == 0) {
+                        PipeBarrier<PIPE_ALL>();
+                        AtomicAdd(flags + 1, int32_t(1));
+                    }
+                }
+            }
+#else
             GMM1GradCombine<0>(gmm1Params, params_, problemShape_, gmmAddrInfo, startBlockIdx, vecSetSyncCom_,
                                expertIdx, 0, gmm2PingPongIdx_);
+#endif
             cumMRows_ += Get<M_VALUE>(problemShape_);
         }
     }
@@ -1429,6 +1494,80 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
 }
 
 template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
+{
+    CrossRankSyncInWorldSize();
+    auto& peer = params_.peermemInfo;
+    auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    Bf16Route::PublishDispatchInput(reinterpret_cast<GM_ADDR>(params_.tilingData->replaySourceX), peer.sourceTokens,
+                                    params_.workspaceInfo.expandedRowIdx, peer.routeIndices, m_, k_, topK_,
+                                    aivCoreIdx_, blockAivNum_, scratch);
+    {
+        TPipe pipe;
+        const uint64_t routes = uint64_t(m_) * topK_;
+        if (!MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
+                pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
+                routes, aivCoreIdx_, blockAivNum_, true)) {
+            using Bits = std::conditional_t<sizeof(TopkWeightT) == 2, uint16_t, uint32_t>;
+            MegaMoeBF16Routing::GatherTopkWeightsFallback(
+                params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
+                routes, aivCoreIdx_, blockAivNum_, scratch.template ReinterpretCast<Bits>(),
+                MegaMoeImpl::kCopyBufferBytes / sizeof(Bits));
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+    CrossRankSyncInWorldSize();
+}
+
+template <typename TopkWeightT>
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
+{
+    MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
+    InitStageLayout();
+    const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+        reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
+    const auto& peer = params_.peermemInfo;
+    GlobalTensor<QuantOutType> x;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(savedState_.ptrA));
+    auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    int32_t ping = 0;
+    if (subBlockIdx_ == 0) {
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+    for (uint32_t e = 0; e < expertPerRank_; ++e) {
+        if (!UpdateGroupParams(e)) continue;
+        const uint32_t rows = Get<M_VALUE>(problemShape_);
+        for (uint32_t job = blockIdx_; job < worldSize_ * dispatchBlockNumPerEP_; job += blockNum_) {
+            const uint32_t src = job / dispatchBlockNumPerEP_;
+            const uint32_t begin = src ? prefix.Get((src - 1) * expertPerRank_ + e) : 0U;
+            if (begin >= rows) continue;
+            const uint32_t limit = src + 1 == worldSize_ ? rows : prefix.Get(src * expertPerRank_ + e);
+            const auto part = GetBalancedTokenRange((limit < rows ? limit : rows) - begin,
+                                                   job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
+            if (part.count == 0) continue;
+            const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
+            const uint64_t target = cumMRows_ + begin + part.start;
+            if (subBlockIdx_ == 0) {
+                CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping);
+            } else {
+                const auto weights = GetRankWinAddrWithOffset(bf16WinRankAddr, src, peer.ptrRoutedTopkWeights - peer.ptrBase);
+                CopyContiguous(savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
+                               weights + uint64_t(sourceRow) * sizeof(TopkWeightT),
+                               uint64_t(part.count) * sizeof(TopkWeightT), 0, 1, scratch);
+            }
+        }
+        cumMRows_ += rows;
+    }
+    if (subBlockIdx_ == 0) {
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+    cumMRows_ = preOffset_ = 0;
+}
+
+template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
 {
     // P0 staging (gather slots / count-table restore / dispatch ring) is a
@@ -1448,9 +1587,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         {
             MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
             auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
-            Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
+            if (params_.tilingData->replaySourceX) {
+                // The entry rank handshake releases the X window for dY. Its route table stays valid.
+                CopyContiguous(params_.peermemInfo.sourceTokens, params_.aGmAddr, uint64_t(m_) * k_ * 2,
+                               aivCoreIdx_, blockAivNum_, scratch);
+            } else {
+                Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
                                             params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices, m_,
                                             k_, topK_, aivCoreIdx_, blockAivNum_, scratch);
+            }
         }
 
         SyncAll<true>();
@@ -1542,6 +1687,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             }
             // Pair-local events cover only local tiles; P2/P3 require every AIV's dZ stores.
             const int32_t p1ReadyTarget = 2 * static_cast<int32_t>(blockNum_);
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2))
+#endif
             {
                 MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_SYNC_WAIT);
                 while (ReadGmByPassDCache(bwFlagAiv1Ready_) < p1ReadyTarget) {

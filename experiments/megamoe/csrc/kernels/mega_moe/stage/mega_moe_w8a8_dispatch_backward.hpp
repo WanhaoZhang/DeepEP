@@ -37,8 +37,15 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     DataCopyExtParams{1, count * a.mapStride * 4U, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
-#ifdef DEEPEP_MEGAMOE_URMA_DY
-        const bool useUrma = remote && GetBlockNum() <= 32;
+        if (!a.dispatchBf16) {
+            const uint64_t offset = uint64_t(first + mapBegin) * a.hidden;
+            // One completion per peer covers the matching data and scale before dHp sees ready.
+            FetchRows<false>(maps, count, peer.xq, q + offset, a.hidden);
+            FetchRows(maps, count, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
+            continue;
+        }
+#ifdef DEEPEP_MEGAMOE_UDMA
+        const bool useUrma = remote;
         if (useUrma) {
             // Scratch sits between the row map and the second quantization input slot.
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
@@ -78,7 +85,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     }
                     GlobalTensor<bfloat16_t> src;
                     src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(remoteBase) + uint64_t(token) * a.hidden);
-#ifdef DEEPEP_MEGAMOE_URMA_DY
+#ifdef DEEPEP_MEGAMOE_UDMA
                     if (useUrma && source != a.rank)
                         src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(raw) +
                                             uint64_t(mapBegin + row + r) * a.hidden);
@@ -131,7 +138,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             for (uint32_t col = 0; col < a.hidden * 2; col += 16384) {
                 const uint32_t size = a.hidden * 2 - col < 16384 ? a.hidden * 2 - col : 16384;
                 const uint64_t dst = raw + uint64_t(mapBegin + row) * a.hidden * 2 + col;
-#ifdef DEEPEP_MEGAMOE_URMA_DY
+#ifdef DEEPEP_MEGAMOE_UDMA
                 if (useUrma && source != a.rank) continue;
 #endif
                 const uint64_t src = remoteBase + uint64_t(token) * a.hidden * 2 + col;

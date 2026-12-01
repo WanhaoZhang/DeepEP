@@ -132,12 +132,14 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
         else:
             z = mx_matmul(x_feature, w1_forward)
 
-        dhp = mx_matmul(feature_quant(do), feature_quant(w2e.T))
+        do_feature = feature_quant(do)
+        dhp = mx_matmul(do_feature, feature_quant(w2e.T))
         h = _swiglu_fp32(z, swiglu_limit, clip_source)
         hp = (h * prob.float()).to(z.dtype)
         dz = _swiglu_backward_fp32(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
         products.append(dhp.float() * h)
-        result["dw2"][expert].copy_(mx_matmul(token_quant(do), token_quant(hp)).cpu())
+        dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
+        result["dw2"][expert].copy_(mx_matmul(token_quant(dy_wgrad), token_quant(hp)).cpu())
         # Scheme A derives the wgrad input from the actual FP8 payload;
         # scheme B takes both directions directly from the dispatched BF16.
         x_wgrad = decode_feature(x_feature) if x_wire == "mxfp8" else xr

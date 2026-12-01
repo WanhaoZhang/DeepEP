@@ -174,7 +174,9 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         recompute,
         source_replay,
         token_pair,
+        dispatch_bf16,
     ):
+        assert not dispatch_bf16
         assert source_replay and not token_pair
         assert scale is None and source.data_ptr() == x.data_ptr()
         assert torch.equal(maps[:, 1], route_order.int()) and offsets.tolist() == [0, m]
@@ -210,6 +212,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         _runtime=SimpleNamespace(ensure_alive=lambda: None, use_caller_stream=lambda: None),
         _prepare_w8a8_backward=lambda dy: SimpleNamespace(backward=backward),
         save_dispatched_x=False,
+        dispatch_bf16=False,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
         shared_precision="bf16",

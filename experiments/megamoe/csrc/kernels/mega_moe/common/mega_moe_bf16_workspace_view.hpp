@@ -217,6 +217,7 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrDpProducts;
     GM_ADDR ptrWideDp;
     GM_ADDR ptrDX;
+    uint32_t dxBandRows;
     GM_ADDR ptrBwFlagDOReleased;
     GM_ADDR ptrBwFlagDZReady;
     GM_ADDR ptrBwFlagDXReady;
@@ -246,7 +247,8 @@ struct BackwardWorkspaceInfo {
         ptrBwFlagDXReady = base + layout.dxReadyOffset;
         ptrRecomputeGate = layout.recompute ? base + layout.recomputeGateOffset : nullptr;
         ptrRecomputeUp = layout.recompute ? base + layout.recomputeUpOffset : nullptr;
-        ptrDX = layout.gmDataGrad ? ptrDO : nullptr;
+        dxBandRows = layout.dxBandRows;
+        ptrDX = layout.gmDataGrad ? ptrDO : (layout.dxScratchOffset ? base + layout.dxScratchOffset : nullptr);
         ptrBwFlagDOReleased = layout.gmDataGrad ? base + layout.doReleasedOffset : nullptr;
         ptrStagedReady = layout.stagedReadyOffset ? base + layout.stagedReadyOffset : nullptr;
         workspaceSize = layout.totalBytes;

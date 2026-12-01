@@ -31,7 +31,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 7:
+    if getattr(extension, "api_protocol", None) != 8:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -47,13 +47,13 @@ class _MegaRuntime(Runtime):
         *,
         bf16=False,
         w8a8_training=False,
-        urma_dy=False,
+        udma_qps=0,
         debug_collectives=False,
         **kwargs,
     ):
-        self._megamoe = not bf16
-        self._megamoe_train = bf16
-        self._megamoe_urma_dy = urma_dy
+        self._megamoe_train = bf16 or w8a8_training
+        self._megamoe = not self._megamoe_train
+        self._megamoe_udma_qps = udma_qps
         self._use_caller_stream = bf16 or w8a8_training
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
@@ -115,7 +115,7 @@ class SymmBuffer:
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
         save_shared_gate_up: bool = True,
-        dispatched_x_save_type: str = "bf16",
+        dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
     ):
         import torch
@@ -144,14 +144,12 @@ class SymmBuffer:
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if bf16 and num_shared_experts:
-                raise ValueError("Shared experts require an FP8 routed path")
+            if bf16 and num_shared_experts > 1:
+                raise ValueError("BF16 supports one local shared expert")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
                 raise ValueError("W8A8 accepts one local BF16 shared MLP")
-            if dispatched_x_save_type not in ("bf16", "mxfp8") or (
-                dispatched_x_save_type == "mxfp8" and not w8a8_training
-            ):
-                raise ValueError("dispatched_x_save_type=mxfp8 requires W8A8 training")
+            if type(dispatch_bf16) is not bool:
+                raise ValueError("dispatch_bf16 must be a bool")
             if type(save_shared_gate_up) is not bool:
                 raise TypeError("save_shared_gate_up must be bool")
             if shared_precision not in ("mxfp8", "bf16"):
@@ -201,7 +199,7 @@ class SymmBuffer:
             debug_collectives,
             save_dispatched_x,
             save_shared_gate_up,
-            dispatched_x_save_type,
+            dispatch_bf16,
             shared_precision,
         )
         collective_check(group, "configuration", error, config)
@@ -223,7 +221,7 @@ class SymmBuffer:
             )
         elif w8a8_training:
             dimensions = (size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
-            forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x)
+            forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x and dispatch_bf16)
             capacity = forward_bytes + ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
         else:
             if not getattr(ext, "quantized_enabled", True):
@@ -238,11 +236,11 @@ class SymmBuffer:
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
         self.save_shared_gate_up = save_shared_gate_up
-        self.shared_precision = shared_precision
+        self.shared_precision = "bf16" if bf16 else shared_precision
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
         self.shared_forward = None
-        self.dispatched_x_save_type = dispatched_x_save_type
+        self.dispatch_bf16 = dispatch_bf16
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -265,7 +263,7 @@ class SymmBuffer:
             timeout,
             bf16=bf16,
             w8a8_training=w8a8_training,
-            urma_dy=need_grad and (getattr(ext, "urma_dy", False) or getattr(ext, "urma_combine", False)),
+            udma_qps=ext.training_udma_qps() if need_grad and hasattr(ext, "training_udma_qps") else 0,
             debug_collectives=debug_collectives,
         )
         if bf16:

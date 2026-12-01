@@ -90,7 +90,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 // Training uses the same Wave, selecting its pre-GMM2 route weighting.
 __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
     GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1, GM_ADDR w2, GM_ADDR s1, GM_ADDR s2, GM_ADDR y,
-    GM_ADDR counts, GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp,
+    GM_ADDR counts, GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
     MegaMoeTilingData tiling, uint64_t ffts_addr, GM_ADDR timerAddr, MegaMoeImpl::SharedBF16Args shared)
 {
 #if defined(__NPU_DEVICE__)
@@ -105,7 +105,7 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
         op;
     op.Init(context, x, ids, p, w1, w2, nullptr, s1, s2, nullptr, nullptr, nullptr, nullptr, nullptr, y, counts,
             workspace, &tiling, nullptr);
-    op.BindTrainingState(dispatch, routes, gateUp);
+    op.BindTrainingState(dispatch, scales, routes, gateUp, staging);
     op.SetTrainingTimer(timer.Enabled() ? &timer : nullptr);
     op.ProcessWithSharedMX(shared);
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
@@ -116,12 +116,12 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
 extern "C" __attribute__((visibility("default"))) void mega_moe_w8a8_training_forward_do(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* p,
     uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts, uint8_t* workspace,
-    uint8_t* dispatch, uint8_t* scales, uint8_t* routes, uint8_t* gate_up, const uint8_t* tiling_host,
+    uint8_t* dispatch, uint8_t* scales, uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
     uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     mega_moe_w8a8_training_forward<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
-                                                                    workspace, dispatch, scales, routes, gate_up,
+                                                                    workspace, dispatch, scales, routes, gate_up, staging,
                                                                     tiling, ffts_addr, timer, *shared);
 }
 
@@ -144,6 +144,7 @@ __mix__(1, 2) __global__ __aicore__
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
+    if (tilingData.shared.w1) MegaMoeSharedBF16::Forward(tilingData.shared, &timer);
     MegaMoeImpl::MegaMoeBF16Forward<TopkWeightT> op;
     op.Init(context, x, topkIds, topkWeights, weight1, weight2, nullptr, nullptr, nullptr, nullptr, yOut,
             expertTokenNumsOut, nullptr, nullptr, nullptr, trainingSavedStateGM, &tilingData,
@@ -151,6 +152,7 @@ __mix__(1, 2) __global__ __aicore__
     op.InitForwardWorkspace(forwardTransientWorkspaceGM);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     op.Process();
+    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<false>(tilingData.shared, yOut, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
@@ -210,7 +212,20 @@ __mix__(1, 2) __global__ __aicore__
     op.Init(context, gradY, topkWeights, weight1, weight2, gradX, gradTopkWeights, gradWeight1, gradWeight2,
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
+    if (tilingData.shared.w1) {
+        MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
+            [&]() __aicore__ { if (tilingData.replaySourceX) op.PublishReplay(); },
+            [&]() __aicore__ { if (tilingData.replaySourceX) op.FetchReplay(); });
+    } else if (tilingData.replaySourceX) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            op.PublishReplay();
+            op.FetchReplay();
+        }
+        // Recomputed GMM1 can consume X immediately on the Cube.
+        MegaMoeSharedBF16::Fence();
+    }
     op.Process();
+    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<true>(tilingData.shared, gradX, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

@@ -18,7 +18,7 @@ struct BackwardWorkspaceLayout {
     uint64_t dzOffset, hpOffset, dpOffset, dispatchReadyOffset, aivReadyOffset, hDoneOffset;
     uint64_t dhpReadyOffset, dzReadyOffset, dxReadyOffset, doReleasedOffset;
     uint64_t controlOffset, totalBytes;
-    uint64_t stagedReadyOffset, wideDpOffset;
+    uint64_t stagedReadyOffset, wideDpOffset, dxScratchOffset, dxBandRows;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
@@ -40,6 +40,8 @@ struct BackwardWorkspaceLayout {
           totalBytes(0),
           stagedReadyOffset(0),
           wideDpOffset(0),
+          dxScratchOffset(0),
+          dxBandRows(0),
           gmDataGrad(UseGmForBackwardDataGrad(savedMode)),
           recompute(savedMode == kSaveNone)
     {
@@ -58,6 +60,27 @@ struct BackwardWorkspaceLayout {
             wideDpOffset = offset;
             offset += vectorCores * (n / 2) * sizeof(float);
         }
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if (recompute) {
+            // The P1 fence releases both recomputed activation planes. Wider dX
+            // bands amortize the all-core handoff and cover more peer rows per PUT phase.
+            const uint64_t nTiles = (h + 255) / 256;
+            const uint64_t cubeCores = vectorCores / 2;
+            const uint64_t wideRows = 128 * ((16 * cubeCores + nTiles - 1) / nTiles);
+            dxBandRows = r < wideRows ? r : wideRows;
+            if (2 * dxBandRows * h * sizeof(uint16_t) > dzOffset - recomputeGateOffset) {
+                // Keep the smaller ring when the released storage cannot hold two wide bands.
+                const uint64_t compactRows = 128 * ((4 * cubeCores + nTiles - 1) / nTiles);
+                dxBandRows = r < compactRows ? r : compactRows;
+            }
+            const uint64_t ringBytes = 2 * dxBandRows * h * sizeof(uint16_t);
+            dxScratchOffset = recomputeGateOffset;
+            if (ringBytes > dzOffset - recomputeGateOffset) {
+                dxScratchOffset = offset;
+                offset += AlignUp(ringBytes, 512);
+            }
+        }
+#endif
         controlOffset = offset;
         dispatchReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);

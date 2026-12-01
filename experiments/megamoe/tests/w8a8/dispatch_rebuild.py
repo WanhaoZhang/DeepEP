@@ -21,7 +21,7 @@ def digest(tensor):
     return hashlib.sha256(data.numpy()).hexdigest()
 
 
-def make_rebuilder(group, x, ids, p, local_experts):
+def make_rebuilder(group, x, ids, p, local_experts, *, dispatch_bf16=True):
     """Rebuild from source tensors using HCCL, independently of the kernel route table."""
     flat_ids = ids.cpu().flatten().long()
     ep, rank = group.size(), group.rank()
@@ -52,9 +52,18 @@ def make_rebuilder(group, x, ids, p, local_experts):
         return recv.index_select(0, row_order)
 
     def rebuild():
-        tokens = exchange(x.detach().index_select(0, order // ids.shape[1]))
+        token_indices = order // ids.shape[1]
         weights = exchange(p.detach().reshape(-1).index_select(0, order))
-        return tokens, weights
+        if dispatch_bf16:
+            return exchange(x.detach().index_select(0, token_indices)), weights
+        from deep_ep_experimental.megamoe._w8a8 import _quantize
+
+        values, scales = _quantize(x.detach())
+        h = x.shape[1]
+        packets = torch.cat((values.view(torch.uint8), scales.reshape(-1, h // 32).view(torch.uint8)), dim=1)
+        received = exchange(packets.index_select(0, token_indices))
+        values, scales = received.split((h, h // 32), dim=1)
+        return values.contiguous().view(torch.float8_e4m3fn), scales.contiguous().view(torch.float8_e8m0fnu), weights
 
     return rebuild, recv_counts.sum(0).tolist()
 
@@ -119,10 +128,11 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         need_grad=True,
         max_recv_tokens=config.capacity,
         gmm1_save_type=config.mode,
+        dispatch_bf16=True,
     )
 
     def measure(keep, kind="bf16"):
-        from deep_ep_experimental.megamoe._w8a8 import quantize_dispatched_x
+        from deep_ep_experimental.megamoe._w8a8 import _quantize
 
         def pack(value):
             if value.ndim == 2 and value.dtype == torch.bfloat16 and value.shape[1] == h:
@@ -133,9 +143,10 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
 
         def rebuild_directions():
             x_rows, weight = rebuild()
-            return (*quantize_dispatched_x(x_rows, expected_counts, config.mode == "none"), weight)
+            q, scale = _quantize(x_rows)
+            return q, scale.reshape(-1, h // 32), weight
 
-        buffer.dispatched_x_save_type = kind
+        buffer.dispatch_bf16 = kind == "bf16"
         buffer.save_dispatched_x = keep
         buffer.dispatch_rebuilder = None if keep else (rebuild if kind == "bf16" else rebuild_directions)
         torch.npu.synchronize()
@@ -187,10 +198,10 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         recreated, output["memory_rebuilt"] = measure(False)
         output["outputs_exact"] = {name: stored[name] == recreated[name] for name in stored}
         assert all(output["outputs_exact"].values()), output["outputs_exact"]
-        for keep in (True, False):
-            directional, _ = measure(keep, "mxfp8")
-            assert directional == stored, (group.rank(), keep, directional, stored)
-        buffer.dispatched_x_save_type = "bf16"
+        packed_saved, _ = measure(True, "mxfp8")
+        packed_rebuilt, _ = measure(False, "mxfp8")
+        assert packed_rebuilt == packed_saved, (group.rank(), packed_rebuilt, packed_saved)
+        buffer.dispatch_bf16 = True
         if config.cross_stream:
             check_cross_stream(buffer, group, x, ids, p, w1, w2, dy)
             output["cross_stream_microbatches_exact"] = 2

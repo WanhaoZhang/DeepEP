@@ -51,7 +51,8 @@ namespace deepep::megamoe::bf16 {
 BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights, torch::Tensor weight1,
                                   torch::Tensor weight2, torch::Tensor expertTokenNums,
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
-                                  double swigluLimit, const std::string& save_gmm1_output, bool captureTimer)
+                                  double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
+                                  const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -66,7 +67,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(expertTokenNums, 1, "expert_token_nums");
     CheckTensor(trainingSavedState, 1, "training_saved_state");
-    CheckTensor(dispatchOutput, 1, "dispatch_output");
+    CheckTensor(dispatchOutput, source_replay ? 2 : 1, source_replay ? "source X" : "dispatch_output");
     const int64_t m = gradY.size(0);
     const int64_t k = gradY.size(1);
     const int64_t expertPerRank = weight1.size(0);
@@ -83,13 +84,25 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(weight1.scalar_type() == torch::kBFloat16, "weight1 must be bfloat16");
     TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
-    const auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
-                                      topkWeightType, weightLayout.transW);
+    TORCH_CHECK(shared.empty() || shared.size() == 6, "Expected shared X, W1, W2, Gate/Up, dW1 and dW2");
+    SharedBF16Launch local(shared, gradY, swigluLimit, allocations_, true, recompute_shared);
+    auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
+                                topkWeightType, weightLayout.transW);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
-    TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
-                    static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
-                "dispatch_output must be UInt8 with at least ", dispatchOutputLayout.totalBytes, " bytes");
+    if (source_replay) {
+        TORCH_CHECK(dispatchOutput.scalar_type() == torch::kBFloat16 && dispatchOutput.device() == gradY.device() &&
+                        dispatchOutput.sizes() == gradY.sizes(), "source X must match grad_y's BF16 shape and device");
+        allocations_.RecordIfForeign(dispatchOutput);
+        tiling.replaySourceX = reinterpret_cast<uint64_t>(dispatchOutput.data_ptr());
+        dispatchOutput = torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)},
+                                      gradY.options().dtype(torch::kUInt8));
+    } else {
+        TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
+                        static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
+                    "dispatch_output must be UInt8 with at least ", dispatchOutputLayout.totalBytes, " bytes");
+    }
 
+    tiling.shared = local.args;
     using SwigluUb = MegaMoeBF16Impl::BackwardSwigluUbLayout;
     const std::size_t ubRestoreBytes = AlignUp(static_cast<std::size_t>(worldSize) * expertPerRank, 128ULL) * 4ULL;
     const std::size_t dispatchElements =
@@ -160,7 +173,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     }
     // Rebuilt dispatch and hook-restored storage can belong to a different stream.
     allocations_.RecordIfForeign(trainingSavedState);
-    allocations_.RecordIfForeign(dispatchOutput);
+    if (!source_replay) allocations_.RecordIfForeign(dispatchOutput);
     return {gradX, gradTopkWeights, gradWeight1, gradWeight2, timer};
 }
 
@@ -212,7 +225,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair)
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
@@ -318,12 +331,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
     }
     a.peers = address(peers_);
+    a.dispatchBf16 = dispatch_bf16;
     a.x = inputAddress(dy);
     a.packedP = inputAddress(packed_p);
     if (raw) {
         if (source_replay) a.replaySourceX = inputAddress(dispatch);
-        a.replayRows = source_replay ? scratch({r, h}, torch::kBFloat16) : inputAddress(dispatch);
-        if (recompute) {
+        if (dispatch_bf16) {
+            a.replayRows = source_replay ? scratch({r, h}, torch::kBFloat16) : inputAddress(dispatch);
+        } else if (!source_replay) {
+            a.replayRows = inputAddress(dispatch);
+        }
+        if (recompute || !dispatch_bf16) {
             a.xq = scratch({r, h}, fp8);
             a.sx = scratch({r, h / 32}, e8m0);
         }
@@ -358,7 +376,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.dw1 = address(dw1);
     a.dw2 = address(dw2);
     // Receive BF16 dY for token-direction quantization independently of dHp.
-    a.deff = scratch({r, h}, torch::kBFloat16);
+    if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
     // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.
     // Recompute mode retains dHp and forms the products during row reduction.
     a.db = scratch({r, f}, torch::kBFloat16);

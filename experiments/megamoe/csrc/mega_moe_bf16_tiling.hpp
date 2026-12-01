@@ -10,6 +10,7 @@
 #define MEGA_MOE_BF16_TILING_HPP
 
 #include <cstdint>
+#include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
 // P1 GMM2-grad writes one FP32 dP partial per packed row and F tile.
 // P6 reduces the partials for each row.
@@ -52,5 +53,7 @@ struct MegaMoeBf16TilingData {
     uint32_t routeWeightBeforeGmm2{1};
     uint32_t backwardSplitExperts{0};
     uint32_t dispatchRanksPerNode{0};
+    uint64_t replaySourceX{0};
+    MegaMoeImpl::SharedBF16Args shared{};
 };
 #endif

@@ -139,6 +139,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         p.dtype == torch.float32,
         allocations,
         shared,
+        owner.dispatch_bf16,
     )
     return state, q1, allocations
 
@@ -188,7 +189,7 @@ def quantize_dispatched_x(x, expert_counts, recompute):
 
 
 def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recompute):
-    # (raw, p), (feature, feature_scale, token, token_scale, p), or legacy H-only triple.
+    # Framework callbacks may provide raw rows, H-axis packets, or prepared GEMM operands.
     if not isinstance(result, (tuple, list)) or len(result) not in (2, 3, 5):
         raise ValueError("Expected canonical (BF16 X, p) or two MXFP8 directions and p")
 
@@ -247,23 +248,15 @@ class W8A8Function(torch.autograd.Function):
         if capture is not None:
             capture.forward = state.timer
         offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
-        save_quantized = owner.save_dispatched_x and owner.dispatched_x_save_type == "mxfp8"
-        # Autograd keeps the device's full route records. Only explicit expert-axis
-        # packing needs the per-expert Python split sizes during forward.
+        ctx.dispatch_bf16 = owner.dispatch_bf16
         ctx.source_replay = replay_x
         routes = state.routes
         buffers = [routes, offsets]
-        dispatch = x if replay_x else None
-        scales = token = ts = None
-        if save_quantized:
-            counts = state.counts.tolist()
-            dispatch, scales, token, ts = quantize_dispatched_x(state.dispatch[: sum(counts)], counts, recompute)
-            ctx.expert_counts = counts
-        else:
-            if owner.save_dispatched_x:
-                dispatch = state.dispatch
-            ctx.expert_counts = state.counts.to("cpu", non_blocking=True)
-            ctx.counts_ready = torch.npu.current_stream().record_event()
+        dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
+        scales = state.scales if owner.save_dispatched_x else None
+        token = ts = None
+        ctx.expert_counts = state.counts.to("cpu", non_blocking=True)
+        ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
             buffers.extend(t for t in (dispatch, scales, token, ts) if t is not None)
         if shared_z is not None:
@@ -316,8 +309,11 @@ class W8A8Function(torch.autograd.Function):
             token_pair = () if token is None else (token, ts)
             if ctx.rebuild_dispatch is not None:
                 padded_rows = sum((n + 63) // 64 * 64 for n in counts)
+                rebuilt = ctx.rebuild_dispatch()
+                if ctx.dispatch_bf16 and isinstance(rebuilt, (tuple, list)) and len(rebuilt) == 3:
+                    raise ValueError("dispatch_bf16 requires raw BF16 X or a directly quantized token-axis X")
                 dispatch, scales, token_pair, p = _validate_rebuilt_dispatch(
-                    ctx.rebuild_dispatch(), owner, rows, padded_rows, ctx.p_dtype, ctx.recompute
+                    rebuilt, owner, rows, padded_rows, ctx.p_dtype, ctx.recompute
                 )
             else:
                 p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
@@ -325,6 +321,8 @@ class W8A8Function(torch.autograd.Function):
                     dispatch = token
                 elif not ctx.source_replay:
                     dispatch = dispatch[:rows]
+                    if scales is not None:
+                        scales = scales[:rows]
             caller = runtime.use_caller_stream()
             plan = owner._prepare_w8a8_backward(dy)
             # Hooks can restore the BF16 source weights on a different stream.
@@ -373,6 +371,7 @@ class W8A8Function(torch.autograd.Function):
                 recompute_shared,
                 ctx.source_replay,
                 token_pair,
+                ctx.dispatch_bf16,
             )
             if capture is not None:
                 capture.backward = timer

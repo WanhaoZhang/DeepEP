@@ -14,10 +14,10 @@
 #include "epilogue/topk_grad_reduce.hpp"
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
-#ifdef DEEPEP_MEGAMOE_URMA_DY
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_dispatch.hpp"
 #endif
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
@@ -114,9 +114,9 @@ private:
     }
     __aicore__ inline bool OwnsDxCombine() const
     {
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
         // The dY GET and dX PUT for a QP must have the same AIV producer.
-        if (GetBlockNum() <= 32U) return VCore() % 2 == 1;
+        return VCore() % 2 == 1;
 #endif
         return VCore() % 2 == 0;
     }
@@ -168,6 +168,9 @@ private:
                                         uint32_t width);
     __aicore__ inline void PublishDy();
     static constexpr uint32_t kReplayBatchRows = 32;
+    template <bool WaitForCompletion = true>
+    __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset,
+                                     uint64_t dst, uint32_t rowBytes);
     __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert);
     template <class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
@@ -196,7 +199,7 @@ private:
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
                                         uint32_t cols);
     __aicore__ inline void SendTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
-#ifdef DEEPEP_MEGAMOE_URMA_DX
+#ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline void SendDxRows(uint32_t start, uint32_t rows);
 #endif
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
@@ -334,6 +337,16 @@ __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uin
 
 __aicore__ inline void FusedTrain::PublishDy()
 {
+    if (!a.dispatchBf16) {
+        const auto publish = [&](uint64_t source, uint64_t offset) __aicore__ {
+            auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
+            MegaMoeSharedBF16::QuantizeFeatures(source, {data, data + uint64_t(a.maxTokens) * a.hidden},
+                                                a.tokens, a.hidden, VCore(), VCores());
+        };
+        publish(a.x, peer.xq);
+        if (a.replaySourceX) publish(a.replaySourceX, peer.replayX);
+        return;
+    }
     const uint64_t bytes = uint64_t(a.tokens) * a.hidden * sizeof(bfloat16_t);
     for (uint64_t off = uint64_t(VCore()) * 16384; off < bytes; off += uint64_t(VCores()) * 16384) {
         const uint32_t count = bytes - off < 16384 ? bytes - off : 16384;
@@ -344,56 +357,83 @@ __aicore__ inline void FusedTrain::PublishDy()
     }
 }
 
+// A canonical interval may straddle peers; every row is addressed by its source token.
+template <bool WaitForCompletion>
+__aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset,
+                                             uint64_t dst, uint32_t rowBytes)
+{
+    for (uint32_t first = 0; first < count;) {
+        const uint32_t rank = records.GetValue(first * a.mapStride);
+        uint32_t end = first + 1;
+        while (end < count && uint32_t(records.GetValue(end * a.mapStride)) == rank) ++end;
+        auto sourceRow = [&](uint32_t row) __aicore__ -> uint32_t {
+            return records.GetValue((first + row) * a.mapStride + 1);
+        };
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if (rank != a.rank) {
+            LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
+            MegaMoeUrma::GetIndexedRows<8, WaitForCompletion>(Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset),
+                end - first, rowBytes, rank, VCore() / 2,
+                reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
+        } else
+#endif
+        {
+            const uint64_t src = reinterpret_cast<uint64_t>(Peer(rank, peerOffset));
+            // The map starts at or above 32 KiB. Gather independent source rows
+            // into packed UB, then write their contiguous expert interval once.
+            constexpr uint32_t gatherBytes = 32U * 1024U;
+            if (rowBytes > gatherBytes || rowBytes % 32 != 0) {
+                for (uint32_t row = first; row < end; ++row)
+                    Copy(dst + uint64_t(row) * rowBytes, src + uint64_t(sourceRow(row - first)) * rowBytes, rowBytes);
+            } else {
+                GlobalTensor<uint8_t> input, output;
+                input.SetGlobalBuffer(Addr(src));
+                output.SetGlobalBuffer(Addr(dst));
+                input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                LocalTensor<uint8_t> packed{TPosition::VECIN, 0, gatherBytes};
+                MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
+                for (uint32_t row = first; row < end;) {
+                    const uint32_t batch = end - row < gatherBytes / rowBytes ? end - row : gatherBytes / rowBytes;
+                    MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_MTE2, EVENT_ID4>();
+                    for (uint32_t i = 0; i < batch; ++i) {
+                        const uint64_t offset = uint64_t(sourceRow(row - first + i)) * rowBytes;
+                        DataCopy(packed[i * rowBytes], input[offset], rowBytes);
+                    }
+                    MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_MTE3, EVENT_ID4>();
+                    DataCopy(output[uint64_t(row) * rowBytes], packed, batch * rowBytes);
+                    row += batch;
+                }
+                MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
+            }
+        }
+        first = end;
+    }
+}
+
 __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert)
 {
     constexpr uint32_t batchRows = kReplayBatchRows;
     constexpr uint32_t chunkBytes = 16 * 1024;
-    const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
     GlobalTensor<int32_t> maps;
     maps.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     maps.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     LocalTensor<int32_t> records{TPosition::VECIN, 2 * chunkBytes, batchRows * a.mapStride};
-    GlobalTensor<uint8_t> dst;
-    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.replayRows));
-    dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    SyncFunc<HardEvent::S_MTE2>();
-    SyncFunc<HardEvent::V_MTE2>();
-    SyncFunc<HardEvent::MTE3_MTE2>();
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    uint32_t slot = 0;
-    uint32_t lastPeer = UINT32_MAX;
-    uint64_t peerBase = 0;
     const auto copyBatch = [&](uint32_t begin, uint32_t rows) __aicore__ {
         const DataCopyExtParams mapCopy{1, rows * a.mapStride * uint32_t(sizeof(int32_t)), 0, 0, 0};
         SyncFunc<HardEvent::S_MTE2>();
         DataCopyPad(records, maps[uint64_t(begin) * a.mapStride], mapCopy,
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
-        for (uint32_t i = 0; i < rows; ++i) {
-            const uint32_t rank = records.GetValue(i * a.mapStride);
-            const uint32_t token = records.GetValue(i * a.mapStride + 1);
-            if (rank != lastPeer) {
-                peerBase = reinterpret_cast<uint64_t>(Peer(rank, peer.replayX));
-                lastPeer = rank;
-            }
-            GlobalTensor<uint8_t> source;
-            source.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(peerBase) + uint64_t(token) * rowBytes);
-            source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            for (uint32_t off = 0; off < rowBytes; off += chunkBytes) {
-                const uint32_t bytes = rowBytes - off < chunkBytes ? rowBytes - off : chunkBytes;
-                const auto id = slot ? EVENT_ID1 : EVENT_ID0;
-                const DataCopyExtParams copy{1, bytes, 0, 0, 0};
-                LocalTensor<uint8_t> tmp{TPosition::VECIN, slot * chunkBytes, chunkBytes};
-                // The previous local write owns this slot until MTE3 completes.
-                WaitFlag<HardEvent::MTE3_MTE2>(id);
-                DataCopyPad(tmp, source[off], copy, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_MTE3>(id);
-                WaitFlag<HardEvent::MTE2_MTE3>(id);
-                DataCopyPad(dst[uint64_t(begin + i) * rowBytes + off], tmp, copy);
-                SetFlag<HardEvent::MTE3_MTE2>(id);
-                slot ^= 1;
-            }
+        if (a.dispatchBf16) {
+            FetchRows(records, rows, peer.replayX, a.replayRows + uint64_t(begin) * a.hidden * 2, a.hidden * 2);
+        } else {
+            const uint64_t offset = uint64_t(begin) * a.hidden;
+            // The matching scale pass on each peer/QP retires both GET streams.
+            FetchRows<false>(records, rows, peer.replayX, a.xq + offset, a.hidden);
+            FetchRows(records, rows, peer.replayX + uint64_t(a.maxTokens) * a.hidden,
+                      a.sx + offset / 32, a.hidden / 32);
         }
     };
     if (expert < a.experts) {
@@ -410,8 +450,6 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
             copyBatch(row, rows - row < batchRows ? rows - row : batchRows);
         }
     }
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     PipeBarrier<PIPE_ALL>();
 }
 
@@ -421,7 +459,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
-    if (a.saveMode != kSaveNone) return;
+    if (!a.replayRows || (a.saveMode != kSaveNone && a.dispatchBf16)) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {
