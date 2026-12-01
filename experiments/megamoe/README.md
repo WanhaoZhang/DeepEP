@@ -486,3 +486,23 @@ python -m deep_ep_experimental.megamoe.timer.bf16 timer --ranks 0-7 --include-wa
 ```
 
 打开 `all_rank_forward_trace.json` 查看 8 个 rank，或打开 `rank_0_forward_trace.json` 单看一张卡。每个 rank 使用自己的前向起点，跨卡横坐标表示相对进度。
+
+## W8A8 FlexBal on Ascend 950
+
+Use `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True, max_recv_tokens=...)` for an EP8 group. Pass canonical BF16 master weights for the local home experts. The device planner chooses replica slots independently for each microbatch. The W8A8 Wave consumes E4M3 weights with their E8M0 scales. Backward quantizes the transposed master weights, returns each routed parameter gradient to its home, and leaves the shared expert local. `last_plan.snapshot` materializes the placement, source quotas and physical counts for diagnostics. Public receive counts use logical owner order. `flexbal_proportional=True` enables proportional source quotas.
+
+For framework replay, set `save_dispatched_x=False` and provide `dispatch_rebuilder_factory(physical_ids, local_slots)`. The factory returns a no-argument callable for that forward. Framework shared backward uses the existing `shared_backward` callback. For native shared forward, shared backward and source-X replay together, pass `num_shared_experts=1, fuse_shared_and_redispatch=True` and both shared weights.
+
+The following command uses the balanced P1 shape, a fused MXFP8 shared forward, framework shared backward and framework replay. Build with `DEEPEP_MEGAMOE_UDMA=OFF` for MTE. Run on eight local NPUs using the installed wheel.
+
+```bash
+torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_training.py \
+  --seq 4096 --hidden 7168 --ffn 2560 --topk 8 --expert-per-rank 8 \
+  --routing-mode balanced --max-recv-tokens 32768 --shared-expert fused \
+  --shared-precision mxfp8 --shared-backward framework --no-save-dispatched-x \
+  --framework-rebuild --save-gmm1-output mxfp8 --save-shared-gate-up \
+  --topk-weight-dtype bf16 --swiglu-limit 10 --microbatches 3 --loops 4 \
+  --warmup 5 --seed 20260825 --output p1-redbox
+```
+
+For the frozen skew experiment, add `--routes /path/to/routes.npz --route-key skew`, use `--max-recv-tokens 71168` and specify a separate output directory for each configuration. Run fixed owner, then add `--flexbal` for online placement. For full fusion replace `--framework-rebuild --shared-backward framework` with `--fuse-shared-and-redispatch`. The default wire format of this branch is MXFP8. Pass `--dispatch-bf16` to compare BF16-wire runs. Grouped timing takes three forwards followed by three backwards in reverse order. The precision reference reconstructs physical groups independently and sums replica gradients in FP32 at the parameter owner.

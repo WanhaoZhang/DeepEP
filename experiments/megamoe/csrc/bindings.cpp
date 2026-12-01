@@ -3,6 +3,8 @@
 
 #include <torch/extension.h>
 #include "plan.hpp"
+#include "balance.hpp"
+#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -16,6 +18,32 @@ PYBIND11_MODULE(_C, module)
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
+    module.attr("rank_planner_window_bytes") = MegaMoeBalance::kRankWindowBytes;
+#ifdef DEEPEP_MEGAMOE_TIMER
+#define DEEPEP_RANK_LABEL(name) #name,
+    module.attr("rank_timer_marks") = std::vector<std::string>{DEEPEP_RANK_MARKS(DEEPEP_RANK_LABEL)};
+#undef DEEPEP_RANK_LABEL
+    module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
+#endif
+    module.attr("w8a8_balance_protocol") = 1;
+    module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
+               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
+    using deepep::megamoe::bf16::BalancePlan;
+    py::class_<BalancePlan>(module, "BalancePlan")
+        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t>(),
+             py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
+             py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
+             py::arg("replica_slots"))
+        .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
+        .def("rank_control", &BalancePlan::rank_control)
+        .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
+        .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
+             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt)
+        .def("publish_mx", &BalancePlan::publish_mx)
+        .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor)
+        .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
+        .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
     module.def("buffer_size", [](int64_t ep, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden) {
@@ -55,7 +83,7 @@ PYBIND11_MODULE(_C, module)
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
-             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false)
+             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false, py::arg("replica") = c10::nullopt)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
     using deepep::megamoe::W8A8BackwardPlan;
     module.def("w8a8_backward_buffer_size", &deepep::megamoe::w8a8_backward_buffer_size, py::arg("world"),
@@ -70,7 +98,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false);
+             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false,
+             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

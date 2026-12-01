@@ -21,9 +21,10 @@ struct TrainParams {
     uint32_t ranksPerNode;
     uint64_t dispatchBf16;
     uint64_t pipeline;
+    uint64_t balanceMap, balanceOffset, balanceEpoch, replica;
     MegaMoeImpl::SharedBF16Args shared;
 };
-static_assert(sizeof(TrainParams) == 488 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 520 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

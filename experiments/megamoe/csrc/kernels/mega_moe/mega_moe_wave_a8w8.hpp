@@ -102,7 +102,9 @@ public:
     __aicore__ inline void SetTrainingTimer(MegaMoeTrainTimerDevice* timer)
     {
         trainingTimer_ = timer;
+        replica_.timer = timer;
     }
+    __aicore__ inline void BindReplica(GM_ADDR descriptor) { replica_.Bind(descriptor); }
     __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging)
     {
         if (staging) {
@@ -122,6 +124,7 @@ public:
     }
 
 private:
+    MegaMoeBalance::MxReplica replica_;
     const SharedBF16Args* sharedMX_ = nullptr;
     Catlass::Arch::Resource<Catlass::Arch::Ascend950>* sharedResource_ = nullptr;
     __aicore__ inline GM_ADDR SharedFlag(SharedWaveFlag flag)
@@ -740,6 +743,15 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
                        CombineQuantMode == COMBINE_NO_QUANT>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
+    if (wave == 0 && replica_.desc) {
+        GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+        for (uint32_t r = 0; r < worldSize_; ++r)
+            windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+        const auto& w = moeWeightTensorListAddrs_;
+        replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
+                      params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
+                      tokenDispatchScratch_.copyTmpBaseAddr, false);
+    }
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
     dispatchPosition = dispatchRange.end;
     return dispatchPosition;
@@ -826,6 +838,8 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             }
             continue;
         }
+        gmm1AddrInfo.replica = replica_;
+        gmm1AddrInfo.replicaSlot = gmm1Position.expertIdx;
         ProblemShape gmm1WaveProblemShape = gmm1ExpertState.problemShape;
         Get<M_VALUE>(gmm1WaveProblemShape) = waveEndTokenIndexInExpert - gmm1Position.tokenIndexInExpert;
         UpdateMoeExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationType, QuantScaleOutType,
@@ -914,6 +928,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             continue;
         }
 
+        gmm2AddrInfo.replica = replica_;
+        gmm2AddrInfo.replicaSlot = gmm2Position.expertIdx;
         ProblemShape gmm2WaveProblemShape = gmm2ExpertState.problemShape;
         Get<M_VALUE>(gmm2WaveProblemShape) = waveEndTokenIndexInExpert - gmm2Position.tokenIndexInExpert;
         UpdateMoeExpertGmm2GlobalBuffer<Weight1Type, ActivationType, QuantScaleOutType>(

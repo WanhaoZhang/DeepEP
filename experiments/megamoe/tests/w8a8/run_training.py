@@ -23,6 +23,11 @@ def arguments():
     ):
         parser.add_argument("--" + field, type=int, default=default)
     parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced"), default="balanced")
+    parser.add_argument("--flexbal", action="store_true")
+    parser.add_argument("--flexbal-proportional", action="store_true")
+    parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
+    parser.add_argument("--routes", type=Path, help="Replay three BF16 P1 logical microbatches from routes.npz")
+    parser.add_argument("--route-key", choices=("balanced", "skew"), default="skew")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
@@ -55,6 +60,10 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.fuse_shared_and_redispatch:
+        if args.framework_rebuild or args.shared_expert == "separate":
+            parser.error("Full fusion requires native shared and native redispatch")
+        args.shared_expert, args.shared_backward, args.save_dispatched_x = "fused", "fused", False
     if args.timer and not args.microbatches:
         args.microbatches = 3
     if args.microbatches < 0:
@@ -136,6 +145,21 @@ def main():
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
         w1, w2 = (inputs[name].npu() for name in ("w1", "w2"))
+        route_batches = None
+        if args.routes:
+            import numpy as np
+
+            with np.load(args.routes, allow_pickle=False) as replay:
+                route_batches = torch.from_numpy(replay[args.route_key])
+            shape = (world, args.seq, args.topk)
+            if tuple(route_batches.shape[1:]) != shape or args.microbatches > len(route_batches):
+                raise ValueError(f"Route archive must cover the microbatches with shape {shape}")
+            if route_batches.dtype != torch.int32:
+                raise ValueError("Replay routes must be int32")
+            local_routes = tuple(batch[rank].to(x.device) for batch in route_batches)
+            ids = local_routes[0]
+            if precision:
+                inputs["ids"] = route_batches[0].flatten(0, 1)
         shared_weights = ()
         if args.shared_expert != "off":
             g = torch.Generator().manual_seed(args.seed + 758)
@@ -165,11 +189,18 @@ def main():
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
             dispatch_bf16=args.dispatch_bf16,
+            flexbal=args.flexbal,
+            flexbal_proportional=args.flexbal_proportional,
+            fuse_shared_and_redispatch=args.fuse_shared_and_redispatch,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
             replay_stream = torch.npu.Stream()
-            rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)
+            if not args.flexbal:
+                rebuilders = [
+                    make_rebuilder(group, x, routing, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)[0]
+                    for routing in (local_routes if route_batches is not None else (ids,))
+                ]
 
         def activate(gate, up):
             import torch_npu
@@ -227,11 +258,14 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
-        def forward(with_counts=False):
+        def forward(with_counts=False, microbatch=0):
+            if route_batches is not None:
+                op.topk_idx = local_routes[microbatch]
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
             if args.framework_rebuild:
                 rebuilt = completion = None
+                rebuild = None if args.flexbal else rebuilders[microbatch if route_batches is not None else 0]
 
                 def prefetch(grad=None):
                     nonlocal rebuilt, completion
@@ -250,7 +284,15 @@ def main():
                         tensor.record_stream(caller)
                     return rebuilt
 
-                op.dispatch_rebuilder = consume
+                if args.flexbal:
+                    def factory(physical_ids, slots):
+                        nonlocal rebuild
+                        rebuild, _ = make_rebuilder(group, x, physical_ids, p, slots, dispatch_bf16=args.dispatch_bf16)
+                        return consume
+
+                    op.dispatch_rebuilder_factory = factory
+                else:
+                    op.dispatch_rebuilder = consume
             if shared_weights and not operator_shared:
                 caller = torch.npu.current_stream()
                 shared_stream.wait_stream(caller)
@@ -281,7 +323,7 @@ def main():
                 y = (y.float() + sy.float()).bfloat16()
             if args.framework_rebuild:
                 y.register_hook(prefetch)
-                op.dispatch_rebuilder = None
+                op.dispatch_rebuilder = op.dispatch_rebuilder_factory = None
             return y, counts
 
         names = ("y", "dx", "dtopk_weights", "dw1", "dw2") + (("shared_dw1", "shared_dw2") if shared_weights else ())
@@ -295,14 +337,29 @@ def main():
 
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
         if precision:
+            values = step(with_counts=True)
+            ref_inputs, expert_start = inputs, rank * args.expert_per_rank
+            placement = op.last_plan if args.flexbal else None
+            if placement and not placement.is_identity:
+                from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs, owner_gradients
+
+                ref_inputs = physical_inputs(inputs, placement.snapshot, rank, report_group)
+                expert_start = rank * placement.snapshot.physical_slots
+                report["flexbal_receive_counts"] = placement.snapshot.receive_counts.tolist()
+                report["plan_digest"] = placement.snapshot.digest
             partial = run_reference(
-                inputs,
+                ref_inputs,
                 x.device,
-                rank * args.expert_per_rank,
+                expert_start,
                 args.save_gmm1_output,
                 args.swiglu_limit,
                 x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
             )
+            if placement and not placement.is_identity:
+                owner_gradients(partial, placement.snapshot, rank, report_group)
+                import numpy as np
+                np.testing.assert_array_equal(ref_inputs["ids"].reshape(world, args.seq, args.topk)[rank].numpy(),
+                                              placement.physical_ids.cpu().numpy())
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
             if shared_weights:
@@ -312,7 +369,7 @@ def main():
                 reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
                 del sy, sdx, sdw1, sdw2
-            values = step(with_counts=True)
+            del ref_inputs
             report["output_sha256"] = {name: digest(value) for name, value in values.items()}
             report["bitwise_equal"] = {
                 name: value.dtype == reference[name].dtype

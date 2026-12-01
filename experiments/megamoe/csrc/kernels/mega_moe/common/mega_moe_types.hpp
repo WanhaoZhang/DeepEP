@@ -16,6 +16,7 @@
 #include "tensor_api/tensor.h"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_constants.hpp"
+#include "w8a8_replica.hpp"
 #include "mega_moe_workspace.hpp"
 #include "mega_moe_bf16_workspace_view.hpp"
 #include "timer/ascend_timer_device.hpp"
@@ -107,6 +108,8 @@ struct Bf16Params {
 };
 
 struct GMMAddrInfo {
+    MegaMoeBalance::MxReplica replica{};
+    uint32_t replicaSlot = 0;
     __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
     GM_ADDR bGlobal;

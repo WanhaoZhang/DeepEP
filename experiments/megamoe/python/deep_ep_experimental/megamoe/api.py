@@ -117,6 +117,9 @@ class SymmBuffer:
         save_shared_gate_up: bool = True,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
+        flexbal: bool = False,
+        flexbal_proportional: bool = False,
+        fuse_shared_and_redispatch: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -148,6 +151,17 @@ class SymmBuffer:
                 raise ValueError("BF16 supports one local shared expert")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
                 raise ValueError("W8A8 accepts one local BF16 shared MLP")
+            if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
+                raise ValueError("flexbal_proportional requires FlexBal")
+            if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if flexbal and (not w8a8_training or size != 8 or num_experts // size > 32
+                            or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
+                raise ValueError("W8A8 FlexBal requires EP8, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+            if fuse_shared_and_redispatch:
+                if not w8a8_training or num_shared_experts != 1:
+                    raise ValueError("Fused shared and redispatch requires one W8A8 training shared expert")
+                save_dispatched_x = False
             if type(dispatch_bf16) is not bool:
                 raise ValueError("dispatch_bf16 must be a bool")
             if type(save_shared_gate_up) is not bool:
@@ -201,6 +215,9 @@ class SymmBuffer:
             save_shared_gate_up,
             dispatch_bf16,
             shared_precision,
+            flexbal,
+            flexbal_proportional,
+            fuse_shared_and_redispatch,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -220,9 +237,18 @@ class SymmBuffer:
                 )
             )
         elif w8a8_training:
-            dimensions = (size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
+            home = num_experts // size
+            dimensions = (size, home * (2 if flexbal else 1), num_max_tokens_per_rank, num_topk, hidden)
             forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x and dispatch_bf16)
-            capacity = forward_bytes + ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
+            backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
+            capacity = forward_bytes + backward_bytes
+            if flexbal:
+                if getattr(ext, "w8a8_balance_protocol", None) != 1:
+                    raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
+                balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
+                capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
+                            + ext.rank_planner_window_bytes)
+                capacity = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -240,6 +266,14 @@ class SymmBuffer:
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
         self.shared_forward = None
+        self.flexbal = flexbal
+        self.flexbal_proportional = flexbal_proportional
+        self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+        self.dispatch_rebuilder_factory = None
+        self._balance = self.last_plan = None
+        self._sequence = self._gradient_epoch = 0
+        self._balance_offset = balance_offset - forward_bytes if flexbal else 0
+        self._w8a8_backward_bytes = backward_bytes if w8a8_training else 0
         self.dispatch_bf16 = dispatch_bf16
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
@@ -266,7 +300,20 @@ class SymmBuffer:
             udma_qps=ext.training_udma_qps() if need_grad and hasattr(ext, "training_udma_qps") else 0,
             debug_collectives=debug_collectives,
         )
-        if bf16:
+        if flexbal:
+            address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+            try:
+                self._balance = ext.BalancePlan(address, capacity, balance_offset, self._runtime.rank, size,
+                                                self.x, hidden, intermediate_hidden, home, home)
+                self._balance.enable_rank_planner()
+            except Exception as failure:
+                error = str(failure)
+            try:
+                collective_check(group, "FlexBal window setup", error)
+            except Exception:
+                self.destroy()
+                raise
+        if bf16 or flexbal:
             self._runtime.barrier()
 
     def allocate_inputs(self):
@@ -296,7 +343,7 @@ class SymmBuffer:
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
         return self
 
-    def _prepare(self, bs, limit=0.0, save_type=None):
+    def _prepare(self, bs, limit=0.0, save_type=None, experts=None):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self.mma_type == "bf16xbf16":
             from ._bf16 import prepare_plan, validate_buffer_inputs
@@ -306,7 +353,8 @@ class SymmBuffer:
         shared_experts = self.num_shared_experts
         if self._w8a8_training and self.shared_forward is not None:
             shared_experts = 0
-        key = (bs, self.max_recv_tokens, shared_experts) if self._w8a8_training else bs
+        experts = experts or self.num_experts // self.group.size()
+        key = (bs, self.max_recv_tokens, shared_experts, experts) if self._w8a8_training else bs
         if self._plan_key == key:
             return
         # 只保留当前 BS 的计划，不让不同 BS 的最坏容量 workspace 累积占满 HBM。
@@ -318,7 +366,7 @@ class SymmBuffer:
             self.x[:bs],
             self.intermediate_hidden,
             self.num_topk,
-            self.num_experts // self.group.size(),
+            experts,
             self.group.size(),
             self.num_max_tokens_per_rank,
             self.mma_type == "fp8xfp4",
@@ -342,7 +390,7 @@ class SymmBuffer:
             try:
                 plan = ext.W8A8BackwardPlan(
                     address + self._w8a8_forward_bytes,
-                    runtime.native.capacity - self._w8a8_forward_bytes,
+                    runtime.native.capacity - self._w8a8_forward_bytes if self.flexbal else self._w8a8_backward_bytes,
                     self.num_max_tokens_per_rank,
                     self.hidden,
                     self.intermediate_hidden,
@@ -486,6 +534,9 @@ class SymmBuffer:
     def destroy(self):
         with self._lock:
             self._runtime.close()
+            if self._balance is not None:
+                self._balance.close()
+                self._balance = self.last_plan = None
             self._plan = self._plan_bs = self._plan_key = None
             self._w8a8_backward_plan = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None

@@ -2,6 +2,7 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "shared_bf16.hpp"
 #include "check.hpp"
@@ -225,14 +226,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16)
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, c10::optional<torch::Tensor> balance_map,
+    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica)
 {
     using namespace MegaMoeTrainW8A8;
-    const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
+    const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
     const int64_t n = dy.size(0), r = maps.size(0);
     const bool raw = dispatch.scalar_type() == torch::kBFloat16;
     const bool recompute = compressed.empty();
-    TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min(experts_, topk_) &&
+    TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 backward shape or activation limit");
     TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
@@ -307,9 +309,26 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
     auto dx = torch::empty_like(dy);
     auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
-    auto dw1 = torch::empty({e, 2 * f, h}, dy.options());
-    auto dw2 = torch::empty({e, h, f}, dy.options());
+    const int64_t home = balance_map ? e / 2 : e;
     TrainParams a{};
+    if (balance_map) {
+        check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
+        TORCH_CHECK(world_ == 8 && e == 2 * home && home > 0 && home <= 32 && h % 256 == 0 && f % 256 == 0,
+                    "Invalid FlexBal tile dimensions");
+        const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
+        const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;
+        TORCH_CHECK(balance_epoch > 0 && balance_offset >= 0 && uint64_t(balance_offset) >= minimum &&
+                    balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),
+                    "Invalid FlexBal gradient window");
+        TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
+        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+        a.replica = inputAddress(*replica);
+        a.balanceMap = inputAddress(*balance_map);
+        a.balanceOffset = balance_offset;
+        a.balanceEpoch = balance_epoch;
+    }
+    auto dw1 = torch::empty({home, 2 * f, h}, dy.options());
+    auto dw2 = torch::empty({home, h, f}, dy.options());
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
     a.shared = local.args;
     a.rank = rank_;

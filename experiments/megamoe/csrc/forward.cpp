@@ -227,7 +227,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                         bool fp32_topk, const StreamAllocations& inputs,
-                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16)
+                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16, c10::optional<torch::Tensor> replica)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -300,11 +300,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                            options.dtype(torch::kUInt8));
     staging.narrow(0, 0, readyBytes).zero_();
 #endif
+    if (replica) {
+        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+        inputs.RecordIfForeign(*replica);
+    }
     mega_moe_w8a8_training_forward_do(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
                                       ptr(ids), ptr(p), ptr(w1), ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts),
                                       ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales), ptr(saved.routes),
                                       ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
-                                      ptr(saved.timer), &local.args);
+                                      ptr(saved.timer), &local.args, replica ? ptr(*replica) : nullptr);
     return saved;
 }
 

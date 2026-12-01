@@ -55,7 +55,7 @@ public:
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
-                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16);
+                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16, c10::optional<torch::Tensor> replica);
 
     int64_t workspace_bytes() const
     {
@@ -88,7 +88,8 @@ public:
         torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
-        bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16);
+        bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16,
+        c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica);
 
 private:
     PlatformInfo platform_;

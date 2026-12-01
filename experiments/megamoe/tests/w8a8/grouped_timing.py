@@ -136,9 +136,9 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             selected = check and i == args.microbatches - 1
             if selected and capture is not None:
                 with capture:
-                    y, counts = forward(with_counts=True)
+                    y, counts = forward(with_counts=True, microbatch=i)
             else:
-                y, counts = forward(with_counts=selected)
+                y, counts = forward(with_counts=selected, microbatch=i)
             if selected:
                 selected_y, selected_counts = y, counts
             outputs.append(y)

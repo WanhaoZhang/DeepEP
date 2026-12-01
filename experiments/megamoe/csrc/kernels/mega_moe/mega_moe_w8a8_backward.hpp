@@ -9,6 +9,8 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_gradient_tiles.hpp"
+#include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
 #include "epilogue/block_epilogue_swiglu_w8a8_backward.hpp"
 #include "epilogue/topk_grad_reduce.hpp"
@@ -75,6 +77,29 @@ public:
 
 private:
     TrainParams a;
+    MegaMoeBalance::GradientTiles gradientTiles_;
+    MegaMoeBalance::MxReplica replica_;
+
+    __aicore__ inline GM_ADDR GradientOutput(uint32_t expert, uint32_t matrix) const
+    {
+        if (a.balanceMap && expert >= a.experts / 2) return gradientTiles_.Partial(a.rank, expert, matrix);
+        const uint64_t bytes = uint64_t(a.ffn) * a.hidden * (matrix ? 2 : 4);
+        return Addr((matrix ? a.dw2 : a.dw1) + expert * bytes);
+    }
+
+    __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
+    {
+        cubeGemm->Run(params, job);
+        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
+        Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
+        const auto coord = scheduler.GetBlockCoord(job);
+        const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
+        auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
+        // A W8A8 FIX tile releases two 128x256 owner reduction tiles.
+        MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row, col, columns);
+        MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row + 128, col, columns);
+    }
+
     MegaMoeTrainTimerDevice* timer_;
     Catlass::Arch::Resource<Arch>* cubeResource_;
     PeerLayout peer;

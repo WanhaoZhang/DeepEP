@@ -597,6 +597,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
+        if (gmmAddrInfo.replica.desc) gmmAddrInfo.replica.Wait(1, gmmAddrInfo.replicaSlot,
+            (nLoc + Get<N_VALUE>(actualShape) + 255) / 256);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
