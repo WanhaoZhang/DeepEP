@@ -499,10 +499,22 @@ The following command uses the balanced P1 shape, a fused MXFP8 shared forward, 
 torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_training.py \
   --seq 4096 --hidden 7168 --ffn 2560 --topk 8 --expert-per-rank 8 \
   --routing-mode balanced --max-recv-tokens 32768 --shared-expert fused \
-  --shared-precision mxfp8 --shared-backward framework --no-save-dispatched-x \
+  --shared-precision mxfp8 --shared-backward framework --shared-activation fsdpturbo-clipped \
+  --no-save-dispatched-x \
   --framework-rebuild --save-gmm1-output mxfp8 --save-shared-gate-up \
   --topk-weight-dtype bf16 --swiglu-limit 10 --microbatches 3 --loops 4 \
   --warmup 5 --seed 20260825 --output p1-redbox
 ```
 
 For the frozen skew experiment, add `--routes /path/to/routes.npz --route-key skew`, use `--max-recv-tokens 71168` and specify a separate output directory for each configuration. Run fixed owner, then add `--flexbal --flexbal-proportional` for online source-proportional placement. Add `--flexbal-fixed-owner` to measure fixed placement through the same physical-slot executor. The runner also accepts a single logical routing NPY such as the embedded 48-expert replay. With `--compare-fixed-dw`, precision reports include a per-home comparison to unsplit token-axis MX groups. For full fusion replace `--framework-rebuild --shared-backward framework` with `--fuse-shared-and-redispatch`. The default wire format of this branch is MXFP8. Pass `--dispatch-bf16` to compare BF16-wire runs. Grouped timing takes three forwards followed by three backwards in reverse order. The precision reference reconstructs physical groups independently and sums replica gradients in FP32 at the parameter owner.
+
+For the clipped reference, make the FSDPTurbo package and CANN `cann_ops_nn` importable by each torchrun worker. For example, in an image with the source at `/FSDPTurbo`, add it to `PYTHONPATH` after sourcing CANN. The upstream `swiglu` and `fsdpturbo-clipped` selections use distinct activation implementations. Record this option when comparing outputs across runs.
+
+| Shared backward | X redispatch | Options with shared forward fused and dispatched X saving disabled |
+| --- | --- | --- |
+| Framework | Framework | `--shared-backward framework --framework-rebuild` |
+| Native | Framework | `--shared-backward fused --framework-rebuild` |
+| Framework | Native | `--shared-backward framework` |
+| Native | Native | `--fuse-shared-and-redispatch` |
+
+Use `--skip performance` for an accuracy-only run, `--skip precision` for timing, and `--timer --microbatches 3 --skip performance` with a Timer-enabled wheel for device traces. The combined per-rank traces are `timer/w8a8_all_ranks_forward_trace.json` and `timer/w8a8_all_ranks_backward_trace.json`. The forward trace includes the ranks' device-planner lanes. Each rank has its own local clock origin.
