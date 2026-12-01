@@ -159,6 +159,7 @@ private:
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline void DispatchAndPutReadyRows();
 #endif
+    __aicore__ inline void PullForwardReplica(uint32_t matrix);
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
@@ -721,6 +722,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #endif
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullForwardReplica(uint32_t matrix)
+{
+    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+    for (uint32_t r = 0; r < worldSize_; ++r)
+        windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+    const auto& w = moeWeightTensorListAddrs_;
+    replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
+                  params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
+                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchNextWave(
     ExpertTokenPosition& dispatchPosition, uint32_t wave)
 {
@@ -743,15 +756,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
                        CombineQuantMode == COMBINE_NO_QUANT>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
-    if (wave == 0 && replica_.desc) {
-        GM_ADDR windows[MegaMoeBalance::kMaxWorld];
-        for (uint32_t r = 0; r < worldSize_; ++r)
-            windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
-        const auto& w = moeWeightTensorListAddrs_;
-        replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
-                      params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
-                      tokenDispatchScratch_.copyTmpBaseAddr, false);
-    }
+    if (wave == 0 && replica_.desc) PullForwardReplica(0);
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
     dispatchPosition = dispatchRange.end;
     return dispatchPosition;
@@ -1077,6 +1082,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 #endif
+    if constexpr (g_coreType == AIV) {
+        if (replica_.desc && GetSubBlockIdx() == 0U) PullForwardReplica(1);
+    }
     MegaMoeSharedBF16::ActivationCursor activation{sharedMX_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
     GMMAddrInfo gmm1AddrInfo{};
     if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {

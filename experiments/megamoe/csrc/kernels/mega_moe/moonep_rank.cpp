@@ -794,7 +794,7 @@ extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32) {
+    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1210,7 +1210,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
             // MoonEP+ home bypass is valid only when the hottest owner fits.
             const int64_t peak = int64_t(N) + max_balance;
-            if (iter == 0 && peak <= capacity && peak * 100 <= int64_t(N) * 115) break;
+            if (fixed_owner || (iter == 0 && peak <= capacity && peak * 100 <= int64_t(N) * 115)) break;
             if (max_balance <= 0 || min_balance >= 0) {
                 break;
             }
@@ -1415,6 +1415,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 if (selected_experts_ub.GetValue(j) == e) slot = epn + j;
             if (slot < 0 && ReadGmByPassDCache(base + ws.alloc + d * E + e) > 0) status = -1;
             WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
+        }
+        if (fixed_owner) {
+            int64_t received = 0;
+            for (int e = d * epn; e < (d + 1) * epn; ++e)
+                received += ReadGmByPassDCache(base + ws.alloc + d * E + e);
+            if (received > capacity) status = -2;
         }
         WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
@@ -2044,6 +2050,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32) {
-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32);
+    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner) {
+    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner);
 }

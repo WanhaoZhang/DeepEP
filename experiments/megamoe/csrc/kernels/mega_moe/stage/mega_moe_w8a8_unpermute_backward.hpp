@@ -2,7 +2,7 @@
 // BF16-style two input/two output DMA slots; preserve FP32 TopK accumulation.
 #pragma once
 
-__aicore__ inline void FusedTrain::CombinePipelined(bool backward)
+__aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t worker, uint32_t workers)
 {
     const uint32_t width = 8192, tiles = (a.hidden + width - 1) / width;
     LocalTensor<float> temp{TPosition::VECCALC, 32768, 8192};
@@ -11,7 +11,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t outputSlot = 0;
-    for (uint64_t task = VCore(); task < uint64_t(a.tokens) * tiles; task += VCores(), outputSlot ^= 1) {
+    for (uint64_t task = worker; task < uint64_t(a.tokens) * tiles; task += workers, outputSlot ^= 1) {
         const uint32_t token = task / tiles, col = (task % tiles) * width,
                        n = a.hidden - col < width ? a.hidden - col : width;
         LocalTensor<float> sum{TPosition::VECCALC, 65536 + outputSlot * 32768, 8192};
@@ -92,14 +92,14 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
     PipeBarrier<PIPE_ALL>();
-    if (backward) CopyTopkGradient();
+    if (backward) CopyTopkGradient(worker, workers);
 }
 
-__aicore__ inline void FusedTrain::CopyTopkGradient()
+__aicore__ inline void FusedTrain::CopyTopkGradient(uint32_t worker, uint32_t workers)
 {
     const uint64_t bytes = uint64_t(a.tokens) * a.topk * WeightBytes();
-    const uint64_t stripe = ((bytes + VCores() * 32 - 1) / (VCores() * 32)) * 32;
-    const uint64_t offset = uint64_t(VCore()) * stripe;
+    const uint64_t stripe = ((bytes + workers * 32 - 1) / (workers * 32)) * 32;
+    const uint64_t offset = uint64_t(worker) * stripe;
     if (offset >= bytes) return;
     Copy(a.dpOutput + offset, reinterpret_cast<uint64_t>(Peer(a.rank, peer.dp)) + offset,
          bytes - offset < stripe ? bytes - offset : stripe);

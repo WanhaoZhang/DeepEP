@@ -512,9 +512,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                          buffer.dispatch_rebuilder_factory is not None, buffer.shared_forward is not None,
                          buffer.shared_backward is not None, sw2.shape[-1] if shared else 0)
             buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens, buffer.flexbal_proportional,
-                                      call_signature("W8A8 forward", signature), p)
+                                      call_signature("W8A8 forward", signature), p, buffer.flexbal_fixed_owner)
             placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
-                                       buffer.flexbal_proportional)
+                                       buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             buffer.last_plan = placement
             buffer._sequence += 1
             if not placement.is_identity:

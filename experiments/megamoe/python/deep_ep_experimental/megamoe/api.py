@@ -119,6 +119,7 @@ class SymmBuffer:
         shared_precision: str = "mxfp8",
         flexbal: bool = False,
         flexbal_proportional: bool = False,
+        flexbal_fixed_owner: bool = False,
         fuse_shared_and_redispatch: bool = False,
     ):
         import torch
@@ -151,6 +152,8 @@ class SymmBuffer:
                 raise ValueError("BF16 supports one local shared expert")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
                 raise ValueError("W8A8 accepts one local BF16 shared MLP")
+            if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
+                raise ValueError("flexbal_fixed_owner requires FlexBal")
             if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
                 raise ValueError("flexbal_proportional requires FlexBal")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
@@ -217,6 +220,7 @@ class SymmBuffer:
             shared_precision,
             flexbal,
             flexbal_proportional,
+            flexbal_fixed_owner,
             fuse_shared_and_redispatch,
         )
         collective_check(group, "configuration", error, config)
@@ -243,7 +247,7 @@ class SymmBuffer:
             backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
             capacity = forward_bytes + backward_bytes
             if flexbal:
-                if getattr(ext, "w8a8_balance_protocol", None) != 1:
+                if getattr(ext, "w8a8_balance_protocol", None) != 2:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
                 capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
@@ -268,6 +272,7 @@ class SymmBuffer:
         self.shared_forward = None
         self.flexbal = flexbal
         self.flexbal_proportional = flexbal_proportional
+        self.flexbal_fixed_owner = flexbal_fixed_owner
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None

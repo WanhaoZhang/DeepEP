@@ -26,7 +26,7 @@ public:
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids, bool capture = false);
     torch::Tensor rank_control(uint64_t signature, bool error);
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
-                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities);
+                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner);
     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping);
     torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready);
     void close();

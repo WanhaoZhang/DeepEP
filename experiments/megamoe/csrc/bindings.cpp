@@ -25,7 +25,7 @@ PYBIND11_MODULE(_C, module)
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("w8a8_balance_protocol") = 1;
+    module.attr("w8a8_balance_protocol") = 2;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
     using deepep::megamoe::bf16::BalancePlan;
@@ -39,7 +39,7 @@ PYBIND11_MODULE(_C, module)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
-             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt)
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
         .def("publish_mx", &BalancePlan::publish_mx)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor)
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)

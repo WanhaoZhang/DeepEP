@@ -120,6 +120,8 @@ private:
     __aicore__ inline void QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
+    bool priorityDw1_;
+    __aicore__ inline void SelectDw1Expert();
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
@@ -205,8 +207,8 @@ private:
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
-    __aicore__ inline void CombinePipelined(bool backward);
-    __aicore__ inline void CopyTopkGradient();
+    __aicore__ inline void CombinePipelined(bool backward, uint32_t worker, uint32_t workers);
+    __aicore__ inline void CopyTopkGradient(uint32_t worker, uint32_t workers);
     __aicore__ inline void GradientTile(uint32_t e, uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     __aicore__ inline void TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t worker,
                                           uint32_t workers, uint32_t rows, uint32_t firstRow, uint32_t paddedBefore);
@@ -503,7 +505,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
 // Preserve route order and maps; no arithmetic or new GM allocation is added.
 __aicore__ inline void FusedTrain::Combine(bool backward)
 {
-    CombinePipelined(backward);
+    CombinePipelined(backward, VCore(), VCores());
     return;
     LocalTensor<bfloat16_t> bf{TPosition::VECIN, 0, 32768};
     LocalTensor<float> sum{TPosition::VECCALC, 65536, 16384};

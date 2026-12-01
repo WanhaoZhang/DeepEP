@@ -24,9 +24,11 @@ def arguments():
         parser.add_argument("--" + field, type=int, default=default)
     parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced"), default="balanced")
     parser.add_argument("--flexbal", action="store_true")
+    parser.add_argument("--flexbal-fixed-owner", action="store_true")
     parser.add_argument("--flexbal-proportional", action="store_true")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
-    parser.add_argument("--routes", type=Path, help="Replay three BF16 P1 logical microbatches from routes.npz")
+    parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
+    parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
     parser.add_argument("--route-key", choices=("balanced", "skew"), default="skew")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
@@ -149,8 +151,14 @@ def main():
         if args.routes:
             import numpy as np
 
-            with np.load(args.routes, allow_pickle=False) as replay:
-                route_batches = torch.from_numpy(replay[args.route_key])
+            replay = np.load(args.routes, allow_pickle=False)
+            if isinstance(replay, np.lib.npyio.NpzFile):
+                with replay:
+                    route_batches = torch.from_numpy(replay[args.route_key])
+            else:
+                route_batches = torch.from_numpy(replay)
+                if route_batches.ndim == 3:
+                    route_batches = route_batches.unsqueeze(0).expand(max(1, args.microbatches), -1, -1, -1)
             shape = (world, args.seq, args.topk)
             if tuple(route_batches.shape[1:]) != shape or args.microbatches > len(route_batches):
                 raise ValueError(f"Route archive must cover the microbatches with shape {shape}")
@@ -191,6 +199,7 @@ def main():
             dispatch_bf16=args.dispatch_bf16,
             flexbal=args.flexbal,
             flexbal_proportional=args.flexbal_proportional,
+            flexbal_fixed_owner=args.flexbal_fixed_owner,
             fuse_shared_and_redispatch=args.fuse_shared_and_redispatch,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
@@ -409,7 +418,14 @@ def main():
                     "actual": actual.flatten()[first].item(),
                     "expected": expected.flatten()[first].item(),
                 }
-            del values, reference, partial
+            del reference, partial
+            if args.compare_fixed_dw and placement and not placement.is_identity:
+                from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
+
+                fixed = run_reference(inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
+                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8")
+                check["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
+                del fixed
 
         if precision:
             n_batches = len(route_batches) if route_batches is not None else 1

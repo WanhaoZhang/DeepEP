@@ -498,6 +498,23 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
+// Prioritize the partial dW1s that unblock an owner. The same cursor is used
+// for borrowed Cube tiles and the final drain, so no tile runs twice.
+__aicore__ inline void FusedTrain::SelectDw1Expert()
+{
+    if (!a.balanceMap) return;
+    for (;;) {
+        if (dw1Expert_ == a.experts) {
+            if (!priorityDw1_) return;
+            priorityDw1_ = false;
+            dw1Expert_ = 0;
+        }
+        const bool shared = dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_);
+        if (shared == priorityDw1_) return;
+        ++dw1Expert_;
+    }
+}
+
 // Cursor state is private to each Cube. Ready flags are immutable until the
 // invocation drains; remember validated producers rather than rescanning them.
 __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
@@ -530,6 +547,7 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
             }
         }
         ++dw1Expert_;
+        SelectDw1Expert();
         dw1Job_ = GetBlockIdx();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
@@ -638,7 +656,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     // dX has already waited for every producer's dZ. Drain the remaining
     // disjoint output tiles in expert order, waiting once for X and once for FIX.
-    for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = GetBlockIdx()) {
+    for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = GetBlockIdx()) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
@@ -754,15 +772,15 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
 
         RankFence(1);
-        if (a.balanceMap) {
-            gradientTiles_.Reduce(VCore(), VCores(), Addr(a.dw1), Addr(a.dw2), true, timer_);
-        }
-        if (shared) {
-            for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 2);
-        }
-        {
+        const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+        if (splitOwner && !OwnsDxCombine()) {
+            gradientTiles_.Reduce(VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, timer_);
+        } else {
+            if (shared) {
+                for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 2);
+            }
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
-            Combine(true);
+            CombinePipelined(true, splitOwner ? VCore() / 2 : VCore(), splitOwner ? GetBlockNum() : VCores());
         }
         RankFence(2);
         WaitWorkers(DW_DONE, 0, GetBlockNum());
@@ -797,6 +815,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == MegaMoeTrainW8A8::kSaveNone) RecomputeGateUp();
         dw1Expert_ = 0;
+        priorityDw1_ = bool(a.balanceMap);
+        SelectDw1Expert();
         dw1Job_ = GetBlockIdx();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
