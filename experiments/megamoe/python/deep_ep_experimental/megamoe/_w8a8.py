@@ -4,6 +4,7 @@
 """Autograd and per-call state for the W8A8 training path."""
 
 import math
+from typing import NamedTuple
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -19,6 +20,47 @@ def _quantize(value):
         value.contiguous().view(-1, width), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
     )
     return data.reshape(value.shape), scale.view(torch.float8_e8m0fnu).reshape(*value.shape[:-1], width // 64, 2)
+
+
+class PreparedW8A8Weight(NamedTuple):
+    forward_pair: tuple[torch.Tensor, torch.Tensor]
+    dgrad_pair: tuple[torch.Tensor, torch.Tensor]
+    stream: torch.Stream
+    ready: torch.Event
+
+
+@torch.no_grad()
+def _prepare_local_weight(weight, stream):
+    experts, rows, cols = weight.shape
+
+    def allocate_pair(n, k):
+        # Activation offload recognizes frozen weight operands through Parameter.
+        values = weight.new_empty((experts, n, k), dtype=torch.float8_e4m3fn)
+        scales = weight.new_empty((experts, n, k // 64, 2), dtype=torch.float8_e8m0fnu)
+        return torch.nn.Parameter(values, requires_grad=False), torch.nn.Parameter(scales, requires_grad=False)
+
+    forward = allocate_pair(rows, cols)
+    dgrad = allocate_pair(cols, rows)
+    weight.record_stream(stream)
+    for index in range(experts):
+        source = weight[index].to(torch.bfloat16)
+        for matrix, pair in ((source, forward), (source.T, dgrad)):
+            values, scales = _quantize(matrix)
+            pair[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
+            pair[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
+            del values, scales
+        del matrix, source
+    return PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
+
+
+def prepare_weights(w1, w2):
+    if w1.device != w2.device or any(
+        w.ndim != 3 or not w.shape[0] or w.dtype not in (torch.bfloat16, torch.float32)
+        or any(size == 0 or size % 64 for size in w.shape[-2:]) for w in (w1, w2)
+    ):
+        raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
+    stream = torch.npu.current_stream(w1.device)
+    return _prepare_local_weight(w1, stream), _prepare_local_weight(w2, stream)
 
 
 def _shared_operand(value):
@@ -119,10 +161,19 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared):
+def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared=None):
     allocations = _extension()._StreamAllocations()
-    q1, q2 = _quantize(w1), _quantize(w2)
-    allocations.remember((*q1, *q2))
+    if prepared is None:
+        q1, q2 = _quantize(w1), _quantize(w2)
+        allocations.remember((*q1, *q2))
+    else:
+        caller = torch.npu.current_stream(x.device)
+        for operand in prepared:
+            if caller == operand.stream:
+                allocations.remember((*operand.forward_pair, *operand.dgrad_pair))
+            else:
+                caller.wait_event(operand.ready)
+        q1, q2 = (operand.forward_pair for operand in prepared)
     state = owner._plan.training_forward(
         x,
         ids,
@@ -224,7 +275,7 @@ def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recomp
 
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2):
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared):
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
@@ -241,7 +292,8 @@ class W8A8Function(torch.autograd.Function):
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
-            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared
+            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x,
+            capture is not None, shared, prepared
         )
         if finish_forward is not None:
             sy, shared_z = finish_forward()
@@ -267,9 +319,10 @@ class W8A8Function(torch.autograd.Function):
         allocations.remember(buffers)
         ctx.allocations = allocations
         ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
+        dgrad = (*prepared[0].dgrad_pair, *prepared[1].dgrad_pair) if prepared is not None else ()
         ctx.save_for_backward(
-            w1,
-            w2,
+            w1 if prepared is None else None,
+            w2 if prepared is None else None,
             dispatch,
             scales,
             token,
@@ -280,6 +333,7 @@ class W8A8Function(torch.autograd.Function):
             sw1,
             sw2,
             shared_z,
+            *dgrad,
             *(w1_forward if recompute else (state.gate_up,)),
         )
         ctx.mark_non_differentiable(state.counts)
@@ -290,6 +344,8 @@ class W8A8Function(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy, _counts=None):
         w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
+        if w1 is None:
+            weights, saved = saved[:4], saved[4:]
         owner = ctx.owner
         source = dispatch if shared_x is None else shared_x
         finish_shared = None
@@ -326,14 +382,15 @@ class W8A8Function(torch.autograd.Function):
                         scales = scales[:rows]
             caller = runtime.use_caller_stream()
             plan = owner._prepare_w8a8_backward(dy)
-            # Hooks can restore the BF16 source weights on a different stream.
-            w1.record_stream(caller)
-            w2.record_stream(caller)
             contiguous_dy = dy.contiguous()
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
-            weights = (*_quantize(w1.transpose(-1, -2)), *_quantize(w2.transpose(-1, -2)))
-            ctx.allocations.remember(weights if contiguous_dy is dy else (*weights, contiguous_dy))
+                ctx.allocations.remember((contiguous_dy,))
+            if w1 is not None:
+                w1.record_stream(caller)
+                w2.record_stream(caller)
+                weights = (*_quantize(w1.transpose(-1, -2)), *_quantize(w2.transpose(-1, -2)))
+                ctx.allocations.remember(weights)
             shared = ()
             recompute_shared = sw1 is not None and shared_z is None
             dsw1 = dsw2 = None
@@ -379,19 +436,20 @@ class W8A8Function(torch.autograd.Function):
                 capture.backward = timer
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None
 
 
 def validate_inputs(buffer, bs, x, ids, p):
-    def match(value, shape, dtype, name):
+    def match(value, shape, dtype, name, *, contiguous=True):
         if (
             not isinstance(value, torch.Tensor)
             or tuple(value.shape) != shape
             or value.dtype not in dtype
             or value.device != buffer._device
-            or not value.is_contiguous()
+            or (contiguous and not value.is_contiguous())
         ):
-            raise ValueError(f"{name} must be a contiguous {dtype} tensor with shape {shape} on the buffer's NPU")
+            layout = "contiguous " if contiguous else ""
+            raise ValueError(f"{name} must be a {layout}{dtype} tensor with shape {shape} on the buffer's NPU")
 
     if not 0 < bs <= buffer.num_max_tokens_per_rank:
         raise ValueError("BS is outside the W8A8 buffer capacity")
@@ -423,7 +481,7 @@ def validate_shared(buffer, sw1, sw2, match):
     return sw1, sw2
 
 
-def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None):
+def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None):
     limit = 0.0 if activation_clamp is None else float(activation_clamp)
     if not math.isfinite(limit) or not 0 <= limit <= torch.finfo(torch.float32).max:
         raise ValueError("activation_clamp must be a finite, nonnegative FP32 value")
@@ -432,8 +490,15 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
     e = buffer.num_experts // runtime.world_size
     match = validate_inputs(buffer, bs, x, ids, p)
     match(y, (bs, h), (torch.bfloat16,), "y")
-    match(w1, (e, 2 * f, h), (torch.bfloat16,), "l1_weights")
-    match(w2, (e, h, f), (torch.bfloat16,), "l2_weights")
+    weight_types = (torch.bfloat16,) if prepared is None else (torch.float32, torch.bfloat16)
+    match(w1, (e, 2 * f, h), weight_types, "l1_weights", contiguous=prepared is None)
+    match(w2, (e, h, f), weight_types, "l2_weights", contiguous=prepared is None)
+    if prepared is not None:
+        if len(prepared) != 2 or not all(isinstance(w, PreparedW8A8Weight) for w in prepared):
+            raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+        for operand, weight in zip(prepared, (w1, w2)):
+            if operand.forward_pair[0].shape != weight.shape or operand.forward_pair[0].device != weight.device:
+                raise ValueError("Prepared routed weights must match the local layer shape and device")
     shared = validate_shared(buffer, sw1, sw2, match)
     inputs = (x, ids, p, w1, w2, *shared)
     input_storage = {t.untyped_storage().data_ptr() for t in inputs}
@@ -450,15 +515,19 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         caller = runtime.use_caller_stream()
         buffer._prepare(bs)
         # Native forward records the tensors it reads; these originals are converted in Python.
-        w1.record_stream(caller)
-        w2.record_stream(caller)
+        if prepared is None:
+            w1.record_stream(caller)
+            w2.record_stream(caller)
         if gradients:
-            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y, sw1, sw2)
+            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared)
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer)
-            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs)[0].counts
+            state, _, _ = _launch_forward(
+                buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, prepared
+            )
+            counts = state.counts
             if finish is not None:
                 sy, _ = finish()
                 y.copy_((y.float() + sy.float()).to(y.dtype))
