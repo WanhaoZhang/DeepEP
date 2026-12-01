@@ -256,6 +256,8 @@ private:
     __gm__ int32_t* bwFlagDispatch_{nullptr};
     __gm__ int32_t* bwFlagAiv1Ready_{nullptr};
     __gm__ int32_t* bwFlagHDone_{nullptr};
+    // Additional counters in the same host-cleared control slot.
+    static constexpr uint32_t kSharedActivationReady = 1, kReplayWeightsReady = 2, kSharedDxReady = 3;
 
     uint32_t m_ = 0;
     uint32_t k_ = 0;
@@ -1254,6 +1256,18 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
             SetFlag<AscendC::HardEvent::V_MTE2>(event);
         }
         Cast(dataResBf16, dataResFp32, AscendC::RoundMode::CAST_RINT, k_);
+        const auto& shared = params_.tilingData->shared;
+        if (shared.w1) {
+            const uint64_t offset = uint64_t(tokenIdx) * k_;
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            DataCopy(dataIn0Bf16, MegaMoeSharedBF16::Plane(shared.dxGate)[offset], k_);
+            DataCopy(dataIn1Bf16, MegaMoeSharedBF16::Plane(shared.dxUp)[offset], k_);
+            SyncFunc<HardEvent::MTE2_V>();
+            MegaMoeSharedBF16::AddInputGradients(dataResBf16, dataIn0Bf16, dataIn1Bf16, dataResFp32, dataIn0Fp32, k_);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        }
         SyncFunc<AscendC::HardEvent::V_MTE3>();
         DataCopy(gradX[tokenIdx * static_cast<int64_t>(k_)], dataResBf16, k_);
     }
@@ -1645,7 +1659,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
             MegaMoeSharedBF16::Activation<true>(shared, blockIdx_, blockNum_);
             PipeBarrier<PIPE_ALL>();
-            AtomicAdd(bwFlagHDone_ + 1, int32_t(1));
+            AtomicAdd(bwFlagHDone_ + kSharedActivationReady, int32_t(1));
         }
         if (subBlockIdx_ == 0) {
             // AIV0s pull peers' raw route dY into packed dO for all experts.
@@ -1679,8 +1693,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             cumMRows_ = preOffset_ = 0;
             FetchReplay();
             PipeBarrier<PIPE_ALL>();
-            SyncAll<true>();
-            CrossRankSyncInWorldSize();  // Release source X before the first remote dX PUT.
+            // SwiGLUGrad reads p from every AIV1 stripe, independently of the X copies on AIV0.
+            if (subBlockIdx_ == 1) AtomicAdd(bwFlagHDone_ + kReplayWeightsReady, int32_t(1));
+            WaitUntilGmFlagAtLeast(bwFlagHDone_ + kReplayWeightsReady, blockNum_);
         }
     }
 
@@ -1723,11 +1738,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
     }
     if constexpr (g_coreType == AscendC::AIC) {
         if (overlapShared) {
-            while (ReadGmByPassDCache(bwFlagHDone_ + 1) < static_cast<int32_t>(blockNum_)) {
-            }
-            MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
+            WaitUntilGmFlagAtLeast(bwFlagHDone_ + kSharedActivationReady, blockNum_);
             Catlass::Arch::Resource<MegaMoeSharedBF16::Arch> resource;
-            MegaMoeSharedBF16::BackwardGradients(shared, resource);
+            MegaMoeSharedBF16::BackwardGradients(shared, resource, timer_);
+            SyncFunc<HardEvent::FIX_S>();
+            AtomicAdd(bwFlagHDone_ + kSharedDxReady, int32_t(1));
         }
     }
     if (!useGmDataGrad) {
@@ -1768,6 +1783,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         PipeBarrier<PIPE_ALL>();
         AtomicAdd((__gm__ int32_t*)bwFlagAiv1Ready_, int32_t(1));
         AtomicAdd((__gm__ int32_t*)bwFlagHDone_, int32_t(1));
+        if (overlapShared && params_.tilingData->replaySourceX) {
+            // All local X readers must finish before acknowledging peers. Combine reuses ptrD on each source.
+            SyncAll<true>();
+            CrossRankSyncInWorldSize();
+        }
     }
 
     // ---- P2: packed dX GEMM + Combine (AIC + AIV0) ----
@@ -1863,6 +1883,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         CrossRankSyncInWorldSize();
 
         // P5: unpermute dX.
+        // Even a rank with no routed expert rows may own source tokens and a shared dX.
+        if (overlapShared) WaitUntilGmFlagAtLeast(bwFlagHDone_ + kSharedDxReady, blockNum_);
         TPipe unpermutePipe;
         UnpermuteBuffInit(&unpermutePipe);
         UnpermuteBackward();

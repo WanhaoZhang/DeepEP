@@ -200,7 +200,8 @@ public:
     {
         const bool cubeStage =
             type == MegaMoeTrainTimer::AIC_SHARED_GATE_UP || type == MegaMoeTrainTimer::AIC_SHARED_DOWN ||
-            type == MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS || type == MegaMoeTrainTimer::AIC_BW_SHARED_GRADS;
+            type == MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS || type == MegaMoeTrainTimer::AIC_BW_SHARED_GRADS ||
+            (type >= MegaMoeTrainTimer::AIC_BW_SHARED_DW2 && type <= MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP);
         if ((g_coreType == AscendC::AIC) != cubeStage) {
             timer_ = nullptr;
         }

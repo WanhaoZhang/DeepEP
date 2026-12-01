@@ -89,7 +89,8 @@ struct BackwardWorkspaceLayout {
         aivReadyOffset = offset;
         offset += AlignUp(4, 32);
         hDoneOffset = offset;
-        offset += AlignUp(4, 32);
+        // P1 arrivals, shared activation, replayed TopK weights and shared dX completion.
+        offset += AlignUp(4 * sizeof(int32_t), 32);
         dhpReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);
         dzReadyOffset = offset;

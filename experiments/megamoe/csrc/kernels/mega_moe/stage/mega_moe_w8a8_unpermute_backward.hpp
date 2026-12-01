@@ -63,20 +63,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
             LoadBF(gate, a.shared.dxGate + offset, n);
             LoadBF(up, a.shared.dxUp + offset, n);
-            PipeBarrier<PIPE_V>();
-            Cast(sum, gate, RoundMode::CAST_NONE, n);
-            Cast(temp, up, RoundMode::CAST_NONE, n);
-            PipeBarrier<PIPE_V>();
-            Add(sum, sum, temp, n);
-            PipeBarrier<PIPE_V>();
-            Cast(gate, sum, RoundMode::CAST_RINT, n);
-            Cast(temp, result, RoundMode::CAST_NONE, n);
-            PipeBarrier<PIPE_V>();
-            Cast(sum, gate, RoundMode::CAST_NONE, n);
-            PipeBarrier<PIPE_V>();
-            Add(sum, temp, sum, n);
-            PipeBarrier<PIPE_V>();
-            Cast(result, sum, RoundMode::CAST_RINT, n);
+            MegaMoeSharedBF16::AddInputGradients(result, gate, up, sum, temp, n);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         }

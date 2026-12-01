@@ -144,6 +144,24 @@ def test_decode_capture_before_dispatch_weight_timer(timer, tmp_path):
     assert [(e["name"], e["start_cycle"]) for e in events] == [("KERNEL_TIMING", 100000), ("AIC_GMM2", 101000)]
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_shared_gradient_projections_on_one_cube_lane(timer, tmp_path, split):
+    p = timer.p
+    previous = p.FIXED_NAMES.index("AIV_BW_SHARED_ADD") + 1
+    names = p.FIXED_NAMES[previous:] if split else ["AIC_BW_SHARED_GRADS"]
+    raw, _ = raw_buffer(timer, phase=1, with_waves=True, fixed_count=len(p.FIXED_NAMES) if split else previous)
+    for i, name in enumerate(names):
+        start = 101000 + i * 1000
+        offset = p.HEADER_WORDS + 2 * p.FIXED_NAMES.index(name)
+        raw[offset : offset + 2] = array("q", [start, start + 1000])
+    path = tmp_path / "rank_0_backward_time.bin"
+    path.write_bytes(raw.tobytes())
+    trace = timer.export_rank(tmp_path, 0)
+    assert [(e["args"]["event_family"], e["tid"], e["ts"], e["dur"]) for e in trace] == [
+        (name, "group_0_AIC_0", i + 1, 1) for i, name in enumerate(names)
+    ]
+
+
 def test_weight_gradient_coordinates_keep_reduction_dimension(timer, tmp_path):
     raw, layout = raw_buffer(timer, phase=1)
     put_event(timer, raw, layout, "AIC_BW_DW2", 0, 101000, 111000, m=128, tile_m=128)

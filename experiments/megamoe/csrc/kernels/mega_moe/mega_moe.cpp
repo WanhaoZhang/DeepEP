@@ -155,7 +155,7 @@ __mix__(1, 2) __global__ __aicore__
     op.InitForwardWorkspace(forwardTransientWorkspaceGM);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     op.Process();
-    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<false>(tilingData.shared, yOut, &timer);
+    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted(tilingData.shared, yOut, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
@@ -233,7 +233,6 @@ __mix__(1, 2) __global__ __aicore__
         MegaMoeSharedBF16::Fence();
     }
     op.Process();
-    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted<true>(tilingData.shared, gradX, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

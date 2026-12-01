@@ -34,23 +34,26 @@ struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloa
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
+template <bool CacheReads = false>
 __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
 {
     GlobalTensor<bfloat16_t> result;
     result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(address));
-    result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    if constexpr (!CacheReads) result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     return result;
 }
 
-template <class LA, class LB>
+template <class LA, class LB, bool CacheReads = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k)
 {
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
     MM mm(resource);
-    auto a = tla::MakeTensor(Plane(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
-    auto b = tla::MakeTensor(Plane(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
+    auto a =
+        tla::MakeTensor(Plane<CacheReads>(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
+    auto b =
+        tla::MakeTensor(Plane<CacheReads>(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
@@ -295,12 +298,14 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
         MXMatmul(gemm, s.mxDy, s.mxW2T, s.dh, s.m, s.f, s.h);
         return;
     }
-    Matmul<Row, Row>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+    Matmul<Row, Row, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
-__aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+__aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
+                                         MegaMoeTrainTimerDevice* capture)
 {
     if (s.mxDy.data) {
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
         const uint32_t pad = (s.m + 63) / 64 * 64;
         MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad);
@@ -312,12 +317,23 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
         }
         return;
     }
-    Matmul<Col, Row>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    {
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DW2);
+        Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    }
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t dz = s.dz + uint64_t(i) * s.m * s.f * 2;
         uint64_t wOffset = uint64_t(i) * s.f * s.h * 2;
-        Matmul<Col, Row>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
-        Matmul<Row, Row>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+        {
+            MegaMoeTrainTimerFixedScope timer(
+                capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
+            Matmul<Col, Row, true>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
+        }
+        {
+            MegaMoeTrainTimerFixedScope timer(
+                capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DX_GATE);
+            Matmul<Row, Row, true>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+        }
     }
 }
 template <class Publish, class Fetch>
@@ -337,22 +353,40 @@ __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice
     }
     Fence();
     if constexpr (g_coreType == AIC) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
         Catlass::Arch::Resource<Arch> resource;
-        BackwardGradients(s, resource);
+        BackwardGradients(s, resource, capture);
     } else {
         fetch();
     }
     Fence();
 }
 
-template <bool Backward>
+// Round routed dX and (gate dX + up dX) separately, then add them in FP32.
+__aicore__ inline void AddInputGradients(LocalTensor<bfloat16_t> routed, LocalTensor<bfloat16_t> gate,
+                                         LocalTensor<bfloat16_t> up, LocalTensor<float> sum, LocalTensor<float> tmp,
+                                         uint32_t n)
+{
+    PipeBarrier<PIPE_V>();
+    Cast(sum, gate, RoundMode::CAST_NONE, n);
+    Cast(tmp, up, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    Add(sum, sum, tmp, n);
+    PipeBarrier<PIPE_V>();
+    Cast(gate, sum, RoundMode::CAST_RINT, n);
+    Cast(tmp, routed, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    Cast(sum, gate, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    Add(sum, tmp, sum, n);
+    PipeBarrier<PIPE_V>();
+    Cast(routed, sum, RoundMode::CAST_RINT, n);
+}
+
 __aicore__ inline void AddToRouted(const SharedBF16Args& s, GM_ADDR routed, MegaMoeTrainTimerDevice* capture)
 {
     Fence();
     if constexpr (g_coreType == AIV) {
-        MegaMoeTrainTimerFixedScope timer(capture, Backward ? MegaMoeTrainTimer::AIV_BW_SHARED_ADD
-                                                            : MegaMoeTrainTimer::AIV_SHARED_ADD);
+        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_SHARED_ADD);
         constexpr uint32_t width = 4096;
         LocalTensor<bfloat16_t> a{TPosition::VECIN, 0, width}, b{TPosition::VECIN, 8192, width};
         LocalTensor<float> sum{TPosition::VECCALC, 16384, width}, tmp{TPosition::VECCALC, 32768, width};
@@ -360,20 +394,9 @@ __aicore__ inline void AddToRouted(const SharedBF16Args& s, GM_ADDR routed, Mega
         const uint64_t size = uint64_t(s.m) * s.h;
         for (uint64_t i = uint64_t(GetBlockIdx()) * width; i < size; i += uint64_t(2 * GetBlockNum()) * width) {
             const uint32_t n = size - i < width ? size - i : width;
-            DataCopy(a, Plane(Backward ? s.dxGate : s.output)[i], n);
-            if constexpr (Backward) DataCopy(b, Plane(s.dxUp)[i], n);
+            DataCopy(a, Plane(s.output)[i], n);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             Cast(sum, a, RoundMode::CAST_NONE, n);
-            if constexpr (Backward) {
-                Cast(tmp, b, RoundMode::CAST_NONE, n);
-                PipeBarrier<PIPE_V>();
-                Add(sum, sum, tmp, n);
-                PipeBarrier<PIPE_V>();
-                Cast(a, sum, RoundMode::CAST_RINT, n);
-                PipeBarrier<PIPE_V>();
-                Cast(sum, a, RoundMode::CAST_NONE, n);
-                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
-            }
             DataCopy(b, y[i], n);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             Cast(tmp, b, RoundMode::CAST_NONE, n);

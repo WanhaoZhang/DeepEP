@@ -749,8 +749,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
             for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, 2);
             {
-                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
-                MegaMoeSharedBF16::BackwardGradients(a.shared, *cubeResource_);
+                MegaMoeSharedBF16::BackwardGradients(a.shared, *cubeResource_, timer_);
             }
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
         }
