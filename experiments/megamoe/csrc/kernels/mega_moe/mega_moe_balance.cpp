@@ -87,18 +87,28 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         TBuf<TPosition::VECCALC> b;
         pipe.InitBuffer(b, kCopyElements * 2);
         auto scratch = b.Get<bfloat16_t>();
-        // Every lane sees the same map. Publish each selected owner plane once even
-        // when several destinations pull it. Other ranks take both fences as usual.
-        uint32_t selected = 0;
-        auto* map = reinterpret_cast<__gm__ int32_t*>(mapping);
         const uint32_t slots = cfg.home + cfg.replicas;
+        // Read the immutable placement table once per lane before scanning
+        // replica slots. Hot publication still needs the map and both fences.
+        static_assert(kMaxWorld * 2 * kMaxHomeExperts * sizeof(int32_t) <= kCopyElements * sizeof(bfloat16_t));
+        auto map = scratch.ReinterpretCast<int32_t>();
+        GlobalTensor<int32_t> sourceMap;
+        sourceMap.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mapping));
+        sourceMap.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
+        DataCopyPad(map, sourceMap, DataCopyExtParams{1, mapBytes, 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SyncFunc<HardEvent::MTE2_S>();
+
+        uint32_t selected = 0;
         for (uint32_t peer = 0; peer < cfg.world; ++peer) {
             for (uint32_t slot = cfg.home; slot < slots; ++slot) {
-                const int32_t expert = ReadGmByPassDCache(map + peer * slots + slot);
+                const int32_t expert = map.GetValue(peer * slots + slot);
                 const int32_t local = expert - static_cast<int32_t>(cfg.rank * cfg.home);
                 if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
             }
         }
+        SyncFunc<HardEvent::S_MTE2>();
         auto* publication = reinterpret_cast<__gm__ uint64_t*>(regions[cfg.rank] + layout.publicationOffset);
         uint32_t resident = 0;
         if (cfg.publicationEpoch && ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
