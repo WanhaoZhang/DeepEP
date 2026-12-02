@@ -781,6 +781,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp && a.replaySourceX);
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
         const bool ownerLane = splitOwner && !OwnsDxCombine();
+        // In the fused MTE path both lanes have already published every dZ/X/dY
+        // input needed by the Cubes. Assign dP to the dX lane on owner ranks so
+        // its sister can continuously service newly published gradient tiles.
+        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !a.udmaStages;
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.
@@ -788,7 +792,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (ownerLane) {
             gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true);
             // Return to dP and the rank handshake as soon as every queue stalls.
-            gradientTiles_.DrainReady(drain, GetBlockNum(), false, timer_);
+            gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
         if (OwnsDxCombine()) {
             while (SendNextDxTile(combineExpert, combineSequence, true)) {
@@ -798,7 +802,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // publication proves every dHp tile is available for the existing
         // reduction, while a different lane can still be sending dX.
         const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
-        if (!splitDxAndDp || !OwnsDxCombine()) {
+        if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
             WaitWorkers(DZ_DONE, a.experts - 1, VCores());
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
             // The other AIV can reduce and return dP while the sending lane drains dX.
@@ -815,7 +819,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 
         RankFence(1);
         if (ownerLane) {
-            gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
+            if (!earlyOwner) gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         } else {
             if (shared) {
                 for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 2);
