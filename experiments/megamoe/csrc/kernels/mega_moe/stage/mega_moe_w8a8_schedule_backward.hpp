@@ -679,7 +679,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         // local dX. Service ready replica or shared-home dW1 jobs using the
         // same cursor as the opportunistic borrower and final weight phase.
         if (a.balanceMap && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
-            !a.udmaStages && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
+            !UsesBackwardUdma() && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
             while (priorityDw1_) {
                 if (!CanRunReadyDw1Tile() || !priorityDw1_) break;
                 RunReadyDw1Tile();
@@ -780,7 +780,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     // with either source replay or an already prepared expert-side X.
     const bool overlapRoutedDhp =
         shared && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && (a.replaySourceX || !a.replayRows);
-    if (a.balanceMap && overlapRoutedDhp && a.replaySourceX && !a.udmaStages &&
+    if (a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
     if constexpr (g_coreType == AIV) {
@@ -826,7 +826,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // In the fused MTE path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. Assign dP to the dX lane on owner ranks so
         // its sister can continuously service newly published gradient tiles.
-        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !a.udmaStages;
+        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.

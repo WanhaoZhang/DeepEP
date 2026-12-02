@@ -144,6 +144,11 @@ private:
     {
         return GetBlockNum() * 2;
     }
+    __aicore__ inline bool UsesBackwardUdma() const
+    {
+        return a.udmaStages & (MegaMoeTransport::BackwardRedispatch | MegaMoeTransport::BackwardDispatch |
+                               MegaMoeTransport::BackwardCombine);
+    }
     __aicore__ inline bool OwnsDxCombine() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA

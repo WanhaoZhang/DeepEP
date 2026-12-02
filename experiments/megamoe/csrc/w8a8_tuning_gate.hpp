@@ -21,7 +21,7 @@ inline bool UseW8A8Tuning(uint32_t world, uint32_t tokens, uint32_t hidden, uint
 #endif
     return world == 8 && tokens == 4096 && hidden == 7168 && ffn == 2560 && topk == 8 &&
            ((!flexbal && experts == 8 && transport == 22) ||
-            (flexbal && physicalPolicy && experts == 16 && transport == 0)) && limit == 10.0F && shared_mx && saved_mx &&
+            (flexbal && physicalPolicy && experts == 16 && (transport == 0 || transport == 2))) && limit == 10.0F && shared_mx && saved_mx &&
            replay_x && !bf16_dispatch && !fp32_topk;
 }
 } // namespace deepep::megamoe
