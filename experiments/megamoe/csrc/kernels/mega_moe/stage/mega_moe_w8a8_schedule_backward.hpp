@@ -796,12 +796,17 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             PublishDy();
         }
         RankFence(0);
-        if (a.balanceMap && VCore() % 2) {
+        const bool splitReplicaWeights =
+            a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
+        const auto pullWeights = [&](uint32_t matrix) __aicore__ {
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
-                          Addr(a.w2b), Addr(a.s2b), 0, true, 2, 16384);
-        }
+                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384);
+        };
+        // dHp needs W2.T and dY. Let its dispatch lane start as soon as W2
+        // is visible. W1.T is only needed by dX, after shared grad preparation.
+        if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
         if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
@@ -814,6 +819,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (shared && !overlapRoutedDhp) PublishFlag(REPLAY_READY, 0, worker, 1);
         } else if (shared) {
             PrepareSharedGradientInputs();
+            if (splitReplicaWeights) pullWeights(0);
         }
         if (!shared && !startFromSavedX) VectorPublish();
         if (!overlapRoutedDhp && VCore() % 2) DispatchTiles();
