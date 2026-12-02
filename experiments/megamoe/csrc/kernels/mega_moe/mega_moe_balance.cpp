@@ -10,6 +10,7 @@
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
 #include "common/moonep_placement.hpp"
+#include "common/w8a8_admission.hpp"
 #include "common/moonep_rank_barrier.hpp"
 #include "mc2_common/mc2_moe_context.hpp"
 
@@ -68,6 +69,7 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
     InitSocState();
     if constexpr (g_coreType == AIV) {
         using namespace MegaMoeBalance;
+        if (!Admitted(cfg.admission)) return;
         auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(context);
         GM_ADDR regions[kMaxWorld];
         for (uint32_t peer = 0; peer < cfg.world; ++peer) {

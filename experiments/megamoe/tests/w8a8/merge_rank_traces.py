@@ -23,8 +23,11 @@ def linked_call(events, phase):
     if len(calls) != 1:
         raise ValueError(f"Expected one profiled {phase} call, got {len(calls)}")
     begin, end = span(calls[0])
-    kernels = sorted((e for e in events if e.get("ph") == "X"
-                      and e.get("args", {}).get("Task Type", "").startswith("KERNEL")
+    def device_work(event):
+        kind = event.get("args", {}).get("Task Type", "")
+        return kind.startswith("KERNEL") or kind in ("UBDMA", "SDMA", "MEMCPY", "MEMSET")
+
+    kernels = sorted((e for e in events if e.get("ph") == "X" and device_work(e)
                       and begin <= timestamp(e) < end), key=timestamp)
     main_name = "mega_moe_w8a8_training_forward" if phase == "forward" else "mega_moe_w8a8_backward"
     main, = [e for e in kernels if main_name in e["name"]]
@@ -34,6 +37,7 @@ def linked_call(events, phase):
     plans = [e for e in kernels if "mega_moe_moonep_rank" in e["name"]]
     parts = {}
     handoff = []
+    preparation = []
     def add(name, a, b):
         if b < a:
             raise ValueError(f"Invalid {name} timestamps")
@@ -46,13 +50,18 @@ def linked_call(events, phase):
         add("planner_to_megamoe", b, start)
         for e in kernels:
             left, right = span(e)
-            if b <= left < start:
-                handoff.append(dict(name=e["name"], start_us=float(left-begin), duration_us=float(right-left)))
+            if left >= start or e is plan:
+                continue
+            item = dict(name=e["name"], start_us=float(left-begin), duration_us=float(right-left),
+                        stream=e["tid"], task_type=e["args"]["Task Type"], planner_overlap_us=float(max(0, min(right, b) - max(left, a))))
+            preparation.append(item)
+            if b <= left:
+                handoff.append(item)
     else:
         add("entry_to_megamoe", begin, start)
     add("megamoe", start, finish)
     add("megamoe_to_return", finish, end)
-    return dict(call_us=float(end-begin), parts_us=parts, handoff_kernels=handoff,
+    return dict(call_us=float(end-begin), parts_us=parts, handoff_kernels=handoff, preparation_kernels=preparation,
                 main_start_us=float(start-begin), profiler_start_us=str(begin))
 
 
@@ -124,10 +133,11 @@ def export(directory, world=8, *, expect_planner=None):
                                    tid=track(rank,0,1), ts=round((last-origin)/protocol.CYCLE_TO_US+offset,3),
                                    dur=(kernel-last)/protocol.CYCLE_TO_US,
                                    args=dict(scope="rank", kernels=clock.get("handoff_kernels", []))))
-                for e in clock.get("handoff_kernels", []):
+                for e in clock.get("preparation_kernels", []):
                     if "wait" not in e["name"].lower():
-                        events.append(dict(ph="X", name=e["name"], cat="handoff_kernel", pid=rank, tid=track(rank,0,2),
-                                           ts=e["start_us"], dur=e["duration_us"], args=dict(scope="rank")))
+                        events.append(dict(ph="X", name=e["name"], cat="preparation_kernel", pid=rank, tid=track(rank,0,2),
+                                           ts=e["start_us"], dur=e["duration_us"], args=dict(scope="rank", stream=e["stream"], task_type=e["task_type"],
+                                               planner_overlap_us=e["planner_overlap_us"])))
             metrics[rank] = dict(clock, origin_cycle=origin, main_cycle=kernel)
         path = directory / f"w8a8_all_ranks_{phase}_trace.json"
         temp = path.with_suffix(".tmp")

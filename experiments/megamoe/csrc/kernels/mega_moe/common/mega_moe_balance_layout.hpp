@@ -92,6 +92,7 @@ enum ForwardDescriptorWord : uint32_t {
 struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
+    uint64_t admission{};
 };
 
 }  // namespace MegaMoeBalance

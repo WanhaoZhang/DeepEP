@@ -43,7 +43,8 @@ PYBIND11_MODULE(_C, module)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
              py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
-        .def("publish_mx", &BalancePlan::publish_mx)
+        .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
+             py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
              py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false)
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
@@ -88,7 +89,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
-             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt)
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt,
+             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("admission") = c10::nullopt,
+             py::arg("shared_gate_up_prepared") = false)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)

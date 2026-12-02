@@ -185,6 +185,13 @@ private:
     __gm__ Mc2MoeContext* mc2Context_{nullptr};
     Params params_{};
     ExpertWeightTensorListAddrs moeWeightTensorListAddrs_{};
+    __aicore__ inline ExpertWeightTensorListAddrs WeightsForSlot(uint32_t slot) const
+    {
+        const auto& home = params_.tilingData->homeMX;
+        if (!home[0] || slot >= moeExpertPerRank_ / 2) return moeWeightTensorListAddrs_;
+        return {reinterpret_cast<GM_ADDR>(home[0]), reinterpret_cast<GM_ADDR>(home[1]),
+                reinterpret_cast<GM_ADDR>(home[2]), reinterpret_cast<GM_ADDR>(home[3])};
+    }
     ExpertWeightTensorListAddrs sharedWeightTensorListAddrs_{};
     MoeStageCommonConfig commonConfig_{};
     GmmExecutionConfig gmmExecutionConfig_{};
@@ -855,7 +862,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
         UpdateMoeExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationType, QuantScaleOutType,
                                         PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE, false,
                                         TopkWeightsPrefetch>(
-            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, epilogueOp_,
+            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, WeightsForSlot(gmm1Position.expertIdx), epilogueOp_,
             gmm1AddrInfo, gmm1ExpertState, gmm1Position.tokenIndexInExpert, gmm1TilesPerMGroup_);
         /*
          * 只有该 problem 从第 0 行覆盖到专家尾，后续 Wave 才不会再次读取同一份 GMM1 权重。
@@ -943,7 +950,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         ProblemShape gmm2WaveProblemShape = gmm2ExpertState.problemShape;
         Get<M_VALUE>(gmm2WaveProblemShape) = waveEndTokenIndexInExpert - gmm2Position.tokenIndexInExpert;
         UpdateMoeExpertGmm2GlobalBuffer<Weight1Type, ActivationType, QuantScaleOutType>(
-            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, gmm2AddrInfo,
+            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, WeightsForSlot(gmm2Position.expertIdx), gmm2AddrInfo,
             gmm2ExpertState, gmm2Position.tokenIndexInExpert);
 #ifdef DEEPEP_MEGAMOE_UDMA
         if (params_.workspaceInfo.combineRowsReady) {
@@ -1263,9 +1270,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
     if (sharedMX_) {
         if constexpr (g_coreType == AIC) {
-            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
-            MegaMoeSharedBF16::Projections(*sharedMX_, *sharedResource_);
-            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            if (!params_.tilingData->sharedGateUpPrepared) {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+                MegaMoeSharedBF16::Projections(*sharedMX_, *sharedResource_);
+                SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            }
             SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
         } else if (GetSubBlockIdx() == 1U) {
             const AivJobContext routeJob{blockIdx_, blockNum_};
@@ -1326,13 +1335,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
+    const SharedMXPair earlyX = sharedMX_ && params_.tilingData->sharedGateUpPrepared ? sharedMX_->mxX : SharedMXPair{};
     const SharedMXPair sharedX = sharedMX_ && sharedMX_->useRoutedQuantizedX ? sharedMX_->mxX : SharedMXPair{};
     if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX, earlyX);
     } else {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX, earlyX);
     }
     if (!sharedMX_) {
         GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,

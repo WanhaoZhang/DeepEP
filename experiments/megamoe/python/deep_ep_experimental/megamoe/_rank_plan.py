@@ -31,21 +31,28 @@ def rank_control(owner, stage, error, signature):
 
 
 class DeviceRankPlan:
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False):
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False, defer_status=False):
         self.physical_ids = physical_ids
         self.mapping = mapping
         self._work = work
         self._quota_fn = _proportional_source_quota if proportional else _source_quota
         self._home = home
         self._capacity = capacity
-        status = work[-8:].cpu().tolist()
+        self._fixed_owner = fixed_owner
+        self.uses_physical = defer_status
+        if not defer_status:
+            self.check_status()
+
+    def check_status(self):
+        status = self._work[-8:].cpu().tolist()
         check_admission(min(status))
         if -2 in status:
             raise ValueError("Fixed owner execution exceeds max_recv_tokens")
         if min(status) < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
         # Fixed-owner ablations exercise the same physical-slot executor as online placement.
-        self.is_identity = not any(status) and not fixed_owner
+        self.is_identity = not any(status) and not self._fixed_owner
+        self.uses_physical |= not self.is_identity
 
     @cached_property
     def snapshot(self):

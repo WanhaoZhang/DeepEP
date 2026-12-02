@@ -184,7 +184,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
 
 
 def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False):
-    if placement is None or placement.is_identity:
+    if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     balance = owner._balance
@@ -228,7 +228,19 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
             value.record_stream(caller)
     else:
         q1, q2 = _block_quant(w1)[:2], _block_quant(w2)[:2]
-    q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push)
+    execution = getattr(placement, "forward_execution", None)
+    home = ()
+    admission = None
+    if execution is None:
+        q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push)
+    else:
+        # Home slots read the original planes. Only replica slots are filled by the wave.
+        home = (*q1, *q2)
+        admission = placement._work[-8:]
+        owner._balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping, admission)
+        q1, q2, replica = execution
+        placement.forward_execution = None
+        allocations.remember((*q1, *q2, *replica))
     state = owner._plan.training_forward(
         x,
         ids,
@@ -247,8 +259,16 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         shared,
         owner.dispatch_bf16,
         owner._udma_stages,
-        *replica[:1],
+        replica[0] if replica else None,
+        home,
+        admission,
+        execution is not None,
     )
+    if execution is not None:
+        # Only synchronize the planner stream for the public admission result.
+        # Both already-submitted consumers check this invocation's status on device.
+        with torch.npu.stream(owner._planner_stream):
+            placement.check_status()
     return state, q1, allocations
 
 
@@ -336,7 +356,7 @@ class W8A8Function(torch.autograd.Function):
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         factory = getattr(owner, "dispatch_rebuilder_factory", None)
         if not owner.save_dispatched_x and factory is not None:
-            ctx.rebuild_dispatch = factory(ids, w1.shape[0] * (2 if placement and not placement.is_identity else 1))
+            ctx.rebuild_dispatch = factory(ids, w1.shape[0] * (2 if placement and placement.uses_physical else 1))
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
         ctx.capture = capture
@@ -481,7 +501,7 @@ class W8A8Function(torch.autograd.Function):
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
             balance_args = ()
-            if placement and not placement.is_identity:
+            if placement and placement.uses_physical:
                 owner._gradient_epoch += 1
                 balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0])
             dx, dp, dw1, dw2, timer = plan.backward(
@@ -534,6 +554,10 @@ def validate_inputs(buffer, bs, x, ids, p):
 def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if w1 is None:
         return ()
+    early = getattr(placement, "early_shared", None)
+    if early is not None:
+        placement.early_shared = None
+        return early
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
     if owner.shared_precision == "mxfp8":
         prepared = getattr(placement, "shared_weight_planes", None)
@@ -548,6 +572,14 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
                 tensor.record_stream(caller)
             state += planes
     return state
+
+
+def _prepare_rank_forward(buffer, mapping, pairs):
+    home = pairs[0][0].shape[0]
+    ready = mapping.new_zeros((2, 2 * home, buffer._balance.aic_workers, 16))
+    descriptor = buffer._balance.make_forward_descriptor(mapping, ready, False)
+    first, second = (tuple(t.new_empty((2 * home, *t.shape[1:])) for t in pair) for pair in pairs)
+    return first, second, (descriptor, ready)
 
 
 def validate_shared(buffer, sw1, sw2, match):
@@ -625,6 +657,23 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                         shared_planes = (*_shared_operand(sw1), *_shared_operand(sw2))
                     weights_ready = stream.record_event()
                     forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
+                parallel = (shared_planes is not None and buffer.fuse_shared_and_redispatch
+                            and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
+                            and not buffer.dispatch_bf16 and not buffer.flexbal_fixed_owner)
+                if parallel:
+                    buffer._planner_stream.wait_stream(caller)
+                    buffer._prepare(bs, experts=2 * e)
+                    pairs = home_planes if prepared is None else tuple(w.forward_pair for w in prepared)
+                    execution = _prepare_rank_forward(buffer, outputs[1], pairs)
+                    with torch.no_grad():
+                        qx = _shared_operand(x)
+                        caller.wait_event(weights_ready)
+                        for tensor in shared_planes:
+                            tensor.record_stream(caller)
+                        # One MX matmul computes both projections. The wave consumes
+                        # plane-major Gate/Up and reuses qx for routed dispatch.
+                        z = _shared_matmul(qx, shared_planes[:2]).view(bs, 2, -1).transpose(0, 1).contiguous()
+                        early_shared = (x, sw1, sw2, z, *qx, *shared_planes)
         except Exception as failure:
             if buffer.flexbal:
                 from ._rank_plan import rank_control
@@ -635,17 +684,23 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             signature = (sequence, bs, limit, str(p.dtype), gradients, buffer.save_dispatched_x,
                          buffer.dispatch_rebuilder_factory is not None, buffer.shared_forward is not None,
                          buffer.shared_backward is not None, sw2.shape[-1] if shared else 0)
-            buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens, buffer.flexbal_proportional,
-                                      call_signature("W8A8 forward", signature), p, buffer.flexbal_fixed_owner)
-            placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
-                                       buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
+            planner_stream = buffer._planner_stream if parallel else caller
+            with torch.npu.stream(planner_stream):
+                buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                          buffer.flexbal_proportional, call_signature("W8A8 forward", signature),
+                                          p, buffer.flexbal_fixed_owner)
+                placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
+                                           buffer.flexbal_proportional, buffer.flexbal_fixed_owner, defer_status=parallel)
+            if parallel:
+                caller.wait_stream(planner_stream)
+                placement.forward_execution = execution
+                placement.early_shared = early_shared
             placement.forward_weights = forward_weights
-            if shared_planes is not None:
+            if shared_planes is not None and not parallel:
                 placement.shared_weight_planes = (shared_planes, weights_ready)
             if timer_capture is not None:
                 timer_capture.rank_workspace = workspace
-            buffer._sequence += 1
-            if not placement.is_identity:
+            if placement.uses_physical:
                 ids, experts = physical, 2 * e
         buffer._prepare(bs, experts=experts)
         # Native forward records the tensors it reads; these originals are converted in Python.
@@ -662,11 +717,12 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if finish is not None:
                 sy, _ = finish()
                 y.copy_((y.float() + sy.float()).to(y.dtype))
-        if placement and not placement.is_identity:
+        if placement and placement.uses_physical:
             # Public counts describe logical home experts, including rows a replica executed.
             totals = placement._work[:runtime.world_size * buffer.num_experts].reshape(runtime.world_size, -1)
             counts = totals[:, runtime.rank * e:(runtime.rank + 1) * e].sum(0, dtype=torch.int32)
         if placement is not None:
+            buffer._sequence += 1
             buffer.last_plan = placement
         if stats is not None:
             stats.add_(counts)

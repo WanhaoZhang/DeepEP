@@ -339,6 +339,7 @@ class SymmBuffer:
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
+        self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._sequence = self._gradient_epoch = 0
         self._balance_offset = balance_offset - forward_bytes if flexbal else 0

@@ -3,6 +3,7 @@
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -213,7 +214,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
-                             torch::Tensor mapping)
+                             torch::Tensor mapping, c10::optional<torch::Tensor> admission)
 {
     CheckAlive();
     CheckMap(mapping);
@@ -229,8 +230,16 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
                 w1.numel() == int64_t(config_.home * layout_.weight1Elements) &&
                 w2.numel() == int64_t(config_.home * layout_.weight2Elements) &&
                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
+    auto cfg = config_;
+    if (admission) {
+        CheckTensor(*admission, 1, "rank admission");
+        TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
+                    admission->numel() == MegaMoeBalance::kMaxWorld, "Invalid rank admission");
+        cfg.admission = reinterpret_cast<uint64_t>(admission->data_ptr());
+        Record(*admission);
+    }
     mega_moe_balance_kernel_do(platform_.aic, c10_npu::getCurrentNPUStream().stream(), Ptr(context_),
-                               Ptr(w1), Ptr(w2), Ptr(mapping), Ptr(s1), Ptr(s2), &config_, false);
+                               Ptr(w1), Ptr(w2), Ptr(mapping), Ptr(s1), Ptr(s2), &cfg, false);
     Record(mapping);
     Record(context_);
 }
@@ -250,9 +259,13 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
         static_cast<int64_t>(owner_push ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
         static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic)};
-    auto descriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, context_.options().dtype(torch::kInt64));
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(descriptor.data_ptr(), sizeof(words), words.data(), sizeof(words),
-                                       ACL_MEMCPY_HOST_TO_DEVICE));
+    // A device allocation may reuse storage still referenced by earlier work on
+    // this stream. Enqueue the write on that same stream and let the copy retain
+    // the pinned source until DMA completes.
+    auto host = torch::empty({MegaMoeBalance::kForwardDescriptorWords},
+                             torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64).pinned_memory(true));
+    std::copy(words.begin(), words.end(), host.data_ptr<int64_t>());
+    auto descriptor = host.to(context_.device(), torch::kInt64, /*non_blocking=*/true);
     // The wrapper retains all three tensors through forward launch. Record
     // their current stream as well for allocator-safe cross-stream destruction.
     Record(physical_to_logical);

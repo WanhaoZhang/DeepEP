@@ -77,7 +77,9 @@ public:
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
-                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> replica);
+                                      const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
+                                      c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
+                                      c10::optional<torch::Tensor> admission, bool shared_gate_up_prepared);
 
     int64_t workspace_bytes() const
     {

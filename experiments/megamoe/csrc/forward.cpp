@@ -273,7 +273,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                         bool fp32_topk, const StreamAllocations& inputs,
-                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> replica)
+                                        const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
+                                      c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
+                                      c10::optional<torch::Tensor> admission, bool shared_gate_up_prepared)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -333,6 +335,26 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
     }
+    if (!home.empty()) {
+        TORCH_CHECK(replica && home.size() == 4 && e % 2 == 0, "Direct home weights require physical slots");
+        const torch::Tensor* physical[] = {&w1, &s1, &w2, &s2};
+        for (size_t i = 0; i < home.size(); ++i) {
+            auto shape = physical[i]->sizes().vec();
+            shape[0] = e / 2;
+            check(home[i], shape, physical[i]->scalar_type(), "resident expert plane");
+            at::assert_no_overlap(home[i], out);
+            inputs.RecordIfForeign(home[i]);
+            tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
+        }
+    }
+    if (admission) {
+        check(*admission, {8}, torch::kInt32, "rank admission");
+        inputs.RecordIfForeign(*admission);
+        tiling.rankAdmission = reinterpret_cast<uint64_t>(admission->data_ptr());
+    }
+    TORCH_CHECK(!shared_gate_up_prepared || (shared.size() == 10 && !tiling.bf16Dispatch),
+                "Prepared Gate/Up requires MXFP8 input, weights and routed dispatch");
+    tiling.sharedGateUpPrepared = shared_gate_up_prepared;
     if (local.args.mxW2.data) ConfigureSharedMXRouting(tiling, platform_.ub);
     if (capture_timer) {
         const int64_t sharedElements = local.args.mxW2.data ? m * local.args.f : 0;
