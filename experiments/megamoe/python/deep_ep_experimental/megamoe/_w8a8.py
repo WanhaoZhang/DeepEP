@@ -239,7 +239,6 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         # Home slots read the original planes. Only replica slots are filled by the wave.
         home = (*q1, *q2)
         admission = placement._work[-8:]
-        owner._balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping, admission)
         q1, q2, replica = execution
         placement.forward_execution = None
         allocations.remember((*q1, *q2, *replica))
@@ -696,6 +695,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                           p, buffer.flexbal_fixed_owner)
                 placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                            buffer.flexbal_proportional, buffer.flexbal_fixed_owner, defer_status=parallel)
+                if parallel:
+                    if prepared is None:
+                        planner_stream.wait_event(weights_ready)
+                    else:
+                        for weight in prepared:
+                            planner_stream.wait_event(weight.ready)
+                    q1, q2 = pairs
+                    # Publish only after admission, on the planner stream. The
+                    # caller can finish shared Gate/Up while the ranks exchange.
+                    buffer._balance.publish_mx(q1[0], q2[0], q1[1], q2[1], mapping, workspace[-8:])
             if parallel:
                 caller.wait_stream(planner_stream)
                 placement.forward_execution = execution
