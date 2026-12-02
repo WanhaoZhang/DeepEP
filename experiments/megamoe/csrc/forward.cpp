@@ -201,7 +201,10 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity)};
     const int64_t elements = layout.Elements(!backward || !recompute);
-    TORCH_CHECK(elements * 8 <= 256LL * 1024 * 1024, "W8A8 Timer exceeds 256 MiB per phase");
+    // Keep the total budget bounded while reserving space for the two
+    // owner-push streams at the original P1 tile capacity.
+    constexpr int64_t timerBudget = 272LL * 1024 * 1024;
+    TORCH_CHECK(elements * 8 <= timerBudget, "W8A8 Timer exceeds 272 MiB per phase");
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
                                       backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
