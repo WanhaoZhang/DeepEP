@@ -491,6 +491,10 @@ python -m deep_ep_experimental.megamoe.timer.bf16 timer --ranks 0-7 --include-wa
 
 Use `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True, max_recv_tokens=...)` for an EP8 group. Pass canonical BF16 master weights for the local home experts. The device planner chooses replica slots independently for each microbatch. The W8A8 Wave consumes E4M3 weights with their E8M0 scales. Backward quantizes the transposed master weights, returns each routed parameter gradient to its home, and leaves the shared expert local. `last_plan.snapshot` materializes the placement, source quotas and physical counts for diagnostics. Public receive counts use logical owner order. `flexbal_proportional=True` enables proportional source quotas.
 
+Home and native shared MXFP8 weight preparation can overlap routing. In backward, owner AIVs sum ready tiles across expert slots and projections and release the remaining tiles after the dX/dP handshake. The FP32 accumulation order within each tile is fixed.
+
+Forward replicas use owner publication followed by destination pulls by default. `flexbal_owner_push=True` or `--flexbal-owner-push` selects the experimental in-kernel push of E4M3 data and E8M0 scales. On the P1 EP8 skew route this increased forward time, so the flag defaults to off.
+
 For framework replay, set `save_dispatched_x=False` and provide `dispatch_rebuilder_factory(physical_ids, local_slots)`. The factory returns a no-argument callable for that forward. Framework shared backward uses the existing `shared_backward` callback. For native shared forward, shared backward and source-X replay together, pass `num_shared_experts=1, fuse_shared_and_redispatch=True` and both shared weights.
 
 The following command uses the balanced P1 shape, a fused MXFP8 shared forward, framework shared backward and framework replay. Build with `DEEPEP_MEGAMOE_UDMA=OFF` for MTE. Run on eight local NPUs using the installed wheel.

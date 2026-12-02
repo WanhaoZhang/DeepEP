@@ -120,6 +120,7 @@ class SymmBuffer:
         flexbal: bool = False,
         flexbal_proportional: bool = False,
         flexbal_fixed_owner: bool = False,
+        flexbal_owner_push: bool = False,
         fuse_shared_and_redispatch: bool = False,
     ):
         import torch
@@ -152,6 +153,8 @@ class SymmBuffer:
                 raise ValueError("BF16 supports one local shared expert")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
                 raise ValueError("W8A8 accepts one local BF16 shared MLP")
+            if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
+                raise ValueError("flexbal_owner_push requires FlexBal")
             if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
                 raise ValueError("flexbal_fixed_owner requires FlexBal")
             if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
@@ -221,6 +224,7 @@ class SymmBuffer:
             flexbal,
             flexbal_proportional,
             flexbal_fixed_owner,
+            flexbal_owner_push,
             fuse_shared_and_redispatch,
         )
         collective_check(group, "configuration", error, config)
@@ -273,6 +277,7 @@ class SymmBuffer:
         self.flexbal = flexbal
         self.flexbal_proportional = flexbal_proportional
         self.flexbal_fixed_owner = flexbal_fixed_owner
+        self.flexbal_owner_push = flexbal_owner_push
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None

@@ -25,6 +25,7 @@ def arguments():
     parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced"), default="balanced")
     parser.add_argument("--flexbal", action="store_true")
     parser.add_argument("--flexbal-fixed-owner", action="store_true")
+    parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
@@ -200,6 +201,7 @@ def main():
             flexbal=args.flexbal,
             flexbal_proportional=args.flexbal_proportional,
             flexbal_fixed_owner=args.flexbal_fixed_owner,
+            flexbal_owner_push=args.flexbal_owner_push,
             fuse_shared_and_redispatch=args.fuse_shared_and_redispatch,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p

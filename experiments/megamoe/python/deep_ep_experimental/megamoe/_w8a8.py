@@ -156,7 +156,9 @@ def _execution_weights(owner, w1, w2, placement, allocations, *, owner_push=Fals
 
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None):
     allocations = _extension()._StreamAllocations()
-    q1, q2, replica = _execution_weights(owner, w1, w2, placement, allocations)
+    q1, q2, replica = _execution_weights(
+        owner, w1, w2, placement, allocations, owner_push=owner.flexbal_owner_push
+    )
     state = owner._plan.training_forward(
         x,
         ids,
