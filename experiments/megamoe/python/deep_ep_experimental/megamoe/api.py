@@ -32,7 +32,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 9:
+    if getattr(extension, "api_protocol", None) != 10:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -139,6 +139,8 @@ class SymmBuffer:
         error = None
         try:
             udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
+            if udma_available:
+                udma_stages = _extension().w8a8_default_udma_stages if w8a8_training else (1 << len(stages)) - 1
             for i, engine in enumerate(stages):
                 if engine not in (None, "mte", "udma"):
                     raise ValueError("Training transport must be mte or udma")
@@ -146,8 +148,10 @@ class SymmBuffer:
                     raise ValueError("Stage transport settings require a training buffer")
                 if engine == "udma" and not udma_available:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
-                if engine == "udma" or (engine is None and udma_available):
+                if engine == "udma":
                     udma_stages |= 1 << i
+                elif engine == "mte":
+                    udma_stages &= ~(1 << i)
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
             integer("num_topk", num_topk, 1, min(32, num_experts))

@@ -668,7 +668,10 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
 __aicore__ inline void FusedTrain::BackwardPipeline()
 {
     const bool shared = a.shared.w1 != 0;
-    const bool overlapRoutedDhp = shared && a.shared.mxDy.data && a.replaySourceX && a.saveMode == kSaveMxFp8;
+    // Routed dHp consumes dY; it can run during shared activation preparation
+    // with either source replay or an already prepared expert-side X.
+    const bool overlapRoutedDhp =
+        shared && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && (a.replaySourceX || !a.replayRows);
     const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
@@ -701,7 +704,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
-        ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp);
+        ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp && a.replaySourceX);
         if (OwnsDxCombine()) {
             while (SendNextDxTile(combineExpert, combineSequence, true)) {
             }

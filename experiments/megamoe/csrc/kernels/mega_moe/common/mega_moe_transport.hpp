@@ -13,7 +13,9 @@ enum Stage : uint32_t {
 #ifdef DEEPEP_MEGAMOE_UDMA
 constexpr uint32_t kDefault =
     ForwardDispatch | ForwardCombine | BackwardRedispatch | BackwardDispatch | BackwardCombine;
+constexpr uint32_t kW8A8Default = ForwardCombine | BackwardRedispatch | BackwardCombine;
 #else
 constexpr uint32_t kDefault = 0;
+constexpr uint32_t kW8A8Default = 0;
 #endif
 }  // namespace MegaMoeTransport
