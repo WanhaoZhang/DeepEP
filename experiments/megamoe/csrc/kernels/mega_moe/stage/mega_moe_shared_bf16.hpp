@@ -301,20 +301,34 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
     Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
+constexpr uint32_t kSharedMxGradientJobs = 5;
+
+__aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrainW8A8::KernelGemm& gemm,
+                                             uint32_t job)
+{
+    const uint32_t pad = (s.m + 63) / 64 * 64;
+    if (job == 0) {
+        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad);
+        return;
+    }
+    const uint32_t plane = (job - 1) / 2;
+    const uint64_t size = uint64_t(plane) * s.h * s.f;
+    if (job % 2) {
+        MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(plane) * s.f * pad), s.mxXToken,
+                 s.dw1 + size * 2, s.f, s.h, pad);
+    } else {
+        MXMatmul(gemm, Offset(s.mxDz, uint64_t(plane) * s.m * s.f), Offset(s.mxW1T, size),
+                 plane ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+    }
+}
+
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
                                          MegaMoeTrainTimerDevice* capture)
 {
     if (s.mxDy.data) {
         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
-        const uint32_t pad = (s.m + 63) / 64 * 64;
-        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad);
-        for (uint32_t i = 0; i < 2; ++i) {
-            uint64_t wf = uint64_t(i) * s.h * s.f;
-            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * 2, s.f, s.h, pad);
-            MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate, s.m,
-                     s.h, s.f);
-        }
+        for (uint32_t job = 0; job < kSharedMxGradientJobs; ++job) BackwardMxProjection(s, gemm, job);
         return;
     }
     {

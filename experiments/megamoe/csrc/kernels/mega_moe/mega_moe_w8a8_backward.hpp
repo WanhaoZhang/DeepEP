@@ -291,6 +291,10 @@ private:
         const uint32_t e = firstBackwardExpert_ + visit;
         return e < a.experts ? e : e - a.experts;
     }
+    bool borrowShared_ = false;
+    uint32_t sharedGradientJob_ = 0, sharedProducersReady_ = 0;
+    __aicore__ inline bool CanBorrowSharedGradient();
+    __aicore__ inline void RunSharedGradient();
     uint32_t dw2DonorVisit_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;

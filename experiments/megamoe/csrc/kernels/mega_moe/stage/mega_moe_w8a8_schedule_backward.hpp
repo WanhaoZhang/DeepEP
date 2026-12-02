@@ -351,21 +351,51 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     return false;
 }
 
+__aicore__ inline bool FusedTrain::CanBorrowSharedGradient()
+{
+    if (!borrowShared_ || sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs) return false;
+    while (sharedProducersReady_ < GetBlockNum()) {
+        auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, sharedProducersReady_));
+        if (ReadGmByPassDCache(flag) < 2) return false;
+        ++sharedProducersReady_;
+    }
+    return true;
+}
+
+__aicore__ inline void FusedTrain::RunSharedGradient()
+{
+    // Shared and routed tiles use the same L1 and event credits. Retire the
+    // preceding routed tile before the full shared projection resets MMAD.
+    PipeBarrier<PIPE_ALL>();
+    const uint32_t job = sharedGradientJob_++;
+    MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_MX_GRAD, 0, job, 1);
+    MegaMoeSharedBF16::BackwardMxProjection(a.shared, *cubeGemm, job);
+    if (sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs)
+        PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
+}
+
 __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows)
 {
     const uint32_t e = BackwardExpert(visit);
     auto ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM));
     for (;;) {
+        bool runShared = false;
         {
             MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, row, rows);
             while (ReadGmByPassDCache(ready) < static_cast<int32_t>(rows)) {
                 if (CanBorrowDw2(visit)) break;
+                runShared = CanBorrowSharedGradient();
+                if (runShared) break;
                 const uint64_t start = GetSystemCycle();
                 while (GetSystemCycle() - start < 64) {
                 }
             }
         }
         if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+        if (runShared) {
+            RunSharedGradient();
+            continue;
+        }
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
         const uint32_t k = (Rows(donor) + 63) / 64 * 64;
         const auto params = MakeDw2Params(donor, k);
@@ -889,17 +919,23 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 MegaMoeSharedBF16::BackwardInputs(a.shared, *cubeResource_);
             }
             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 1);
+            borrowShared_ = overlapRoutedDhp && a.balanceMap && a.replaySourceX && !UsesBackwardUdma();
             if (overlapRoutedDhp) {
                 KernelGemm routedGemm(*cubeResource_);
                 cubeGemm = &routedGemm;
                 ComputeDBTiles();
+                if (borrowShared_) {
+                    for (uint32_t i = sharedProducersReady_; i < GetBlockNum(); ++i)
+                        WaitFlagValue(SHARED_VECTOR, 0, i, 2);
+                    while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
+                }
                 cubeGemm = nullptr;
             }
-            for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, 2);
-            {
+            if (!borrowShared_) {
+                for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, 2);
                 MegaMoeSharedBF16::BackwardGradients(a.shared, *cubeResource_, timer_);
+                PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
             }
-            PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
         }
         KernelGemm routedGemm(*cubeResource_);
         cubeGemm = &routedGemm;
