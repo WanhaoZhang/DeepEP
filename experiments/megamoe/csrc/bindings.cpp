@@ -13,6 +13,7 @@ PYBIND11_MODULE(_C, module)
 {
     module.attr("api_protocol") = 10;
     module.attr("quantized_enabled") = true;
+    module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
@@ -96,7 +97,7 @@ PYBIND11_MODULE(_C, module)
     py::class_<BF16Plan>(module, "BF16Plan")
         .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t>(), py::arg("address"),
              py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = MegaMoeTransport::kDefault)
+             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = MegaMoeTransport::kBF16Default)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),

@@ -24,7 +24,7 @@ struct BackwardWorkspaceLayout {
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
                                                             uint32_t vectorCores,
-                                                            uint32_t udmaStages = MegaMoeTransport::kDefault)
+                                                            uint32_t udmaStages = MegaMoeTransport::kBF16Default)
         : doOffset(0),
           recomputeGateOffset(0),
           recomputeUpOffset(0),

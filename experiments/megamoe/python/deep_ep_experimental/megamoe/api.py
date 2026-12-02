@@ -140,7 +140,8 @@ class SymmBuffer:
         try:
             udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
             if udma_available:
-                udma_stages = _extension().w8a8_default_udma_stages if w8a8_training else (1 << len(stages)) - 1
+                ext = _extension()
+                udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
             for i, engine in enumerate(stages):
                 if engine not in (None, "mte", "udma"):
                     raise ValueError("Training transport must be mte or udma")
