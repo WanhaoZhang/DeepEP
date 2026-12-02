@@ -22,11 +22,13 @@ def timer(monkeypatch):
     return importlib.import_module("deep_ep_experimental.megamoe.timer.bf16.trace_parser")
 
 
-def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
+def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None, dynamic_count=None):
     p = timer.p
     if fixed_count is None:
         fixed_count = len(p.FIXED_NAMES)
-    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count)
+    if dynamic_count is None:
+        dynamic_count = len(p.DYNAMIC_NAMES)
+    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count, dynamic_count=dynamic_count)
     raw = array("q", [0]) * layout["elements"]
     if with_waves:
         raw[layout["waves"] :] = array("q", [-1]) * (layout["elements"] - layout["waves"])
@@ -39,7 +41,7 @@ def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
             2,
             phase,
             fixed_count,
-            len(p.DYNAMIC_NAMES),
+            dynamic_count,
             7,
             258,
             129,
@@ -64,7 +66,7 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
     start_offset = p.HEADER_WORDS + core * layout["stride"] + logical * 2
     raw[start_offset : start_offset + 2] = array("q", [start, end])
     raw[layout["counts"] + core * layout["count_stride"] + family] = index + 1
-    offset = layout["metadata"] + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * 7
+    offset = layout["metadata"] + ((core * raw[6] + family) * layout["capacity"] + index) * 7
     raw[offset : offset + 7] = array(
         "q", [(3 << 32) | m, (2 << 32) | 66, (tile_m << 32) | 256, 258, (256 << 32) | 128, 0, 0]
     )
@@ -142,6 +144,16 @@ def test_decode_capture_before_dispatch_weight_timer(timer, tmp_path):
     path.write_bytes(raw.tobytes())
     events, _ = timer.decode(path, 0)
     assert [(e["name"], e["start_cycle"]) for e in events] == [("KERNEL_TIMING", 100000), ("AIC_GMM2", 101000)]
+
+
+def test_decode_replica_capture_before_owner_push(timer, tmp_path):
+    raw, layout = raw_buffer(timer, with_waves=True, dynamic_count=timer.p.DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"))
+    put_event(timer, raw, layout, "AIV_REPLICA_W1", 0, 101000, 112000, wave=1, core=2)
+    path = tmp_path / "rank_0_forward_time.bin"
+    path.write_bytes(raw.tobytes())
+    events, _ = timer.decode(path, 0)
+    work = next(event for event in events if event["name"] == "AIV_REPLICA_W1")
+    assert work["task"]["row_start"] == 384 and work["start_cycle"] == 101000
 
 
 def test_weight_gradient_coordinates_keep_reduction_dimension(timer, tmp_path):
