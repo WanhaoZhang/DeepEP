@@ -1,3 +1,4 @@
+#include "w8a8_tuning_gate.hpp"
 // Copyright (c) 2026, Lu Lu
 // Modified by guofanfeng 2026
 
@@ -405,7 +406,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute)
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
-    mega_moe_w8a8_backward_do(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
+    auto launch = &mega_moe_w8a8_backward_do;
+#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
+    if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
+        UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
+                     bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
+                     bool(a.dispatchBf16), bool(a.topkWeightType))) launch = &mega_moe_w8a8_backward_tuned_do;
+#endif
+    launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
     return {dx, dp, dw1, dw2, timer};
 }
 

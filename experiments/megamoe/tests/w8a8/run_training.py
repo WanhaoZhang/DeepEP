@@ -23,7 +23,7 @@ def arguments():
         ("loops", 20),
     ):
         parser.add_argument("--" + field, type=int, default=default)
-    parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced"), default="balanced")
+    parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced", "rank-balanced-random", "rank-balanced-empty", "rank-balanced-tails"), default="balanced")
     parser.add_argument(
         "--weight-quant",
         choices=("2d", "1d"),
@@ -64,6 +64,7 @@ def arguments():
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
+    parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
         type=int,
@@ -74,6 +75,8 @@ def arguments():
     args = parser.parse_args()
     if args.timer and not args.microbatches:
         args.microbatches = 3
+    if args.reverse_check and args.skip == "precision":
+        parser.error("--reverse-check requires precision validation")
     if args.microbatches < 0:
         parser.error("--microbatches must be nonnegative")
     if args.framework_rebuild and args.save_dispatched_x:
@@ -122,6 +125,41 @@ def kernel_samples(step, warmup, loops, path, microbatches=1):
     return samples
 
 
+def regression_routes(inputs, args, world):
+    """Random expert counts with a provable per-rank receive bound.
+
+    One selected expert per rank preserves EP8/TopK8 and the frozen32768-row
+    receive allocation while exercising expert skew, empty experts and tails.
+    """
+    import torch
+    if args.topk != world or args.expert_per_rank != 8:
+        raise ValueError("Rank-balanced regression routes require TopK=EP and8 local experts")
+    rows = world * args.seq
+    generator = torch.Generator().manual_seed(args.seed + 81273)
+    local = torch.randint(8, (rows, world), generator=generator)
+    if args.routing_mode == 'rank-balanced-empty':
+        local.remainder_(7)
+    elif args.routing_mode == 'rank-balanced-tails':
+        counts = [0, 1, 31, 32, 63, 64, 127, rows - 318]
+        if counts[-1] < 0: raise ValueError('Tail routing requires at least318 global tokens')
+        values = torch.repeat_interleave(torch.arange(8), torch.tensor(counts))
+        for peer in range(world): local[:, peer] = values[torch.randperm(rows, generator=generator)]
+    ids = local + torch.arange(world)[None, :] * args.expert_per_rank
+    order = torch.rand((rows, world), generator=generator).argsort(1)
+    ids = ids.gather(1, order).to(torch.int32)
+    counts = torch.bincount(ids.long().flatten(), minlength=world * args.expert_per_rank)
+    received = counts.reshape(world, args.expert_per_rank).sum(1)
+    if args.max_recv_tokens is not None and int(received.max()) > args.max_recv_tokens:
+        raise ValueError('Regression routes exceed the declared receive allocation')
+    inputs['ids'] = ids
+    inputs['all_counts'] = counts
+    inputs['source_to_destination_rows'] = torch.stack([
+        torch.bincount(part.long().flatten() // args.expert_per_rank, minlength=world)
+        for part in ids.split(args.seq)
+    ])
+    return inputs
+
+
 def main():
     args = arguments()
     # Run the public wheel with the same CPU input snapshots and route combine as the BF16 device suite.
@@ -151,7 +189,14 @@ def main():
     op = None
     weight_hooks = ExitStack()
     try:
+        regression_routing = args.routing_mode.startswith('rank-balanced-')
+        routing_mode = args.routing_mode
+        if regression_routing: args.routing_mode = 'balanced'
         inputs = make_inputs(args, rank, world, global_tokens=precision)
+        args.routing_mode = routing_mode
+        if regression_routing:
+            if not precision: raise ValueError('Rank-balanced regression requires precision mode')
+            regression_routes(inputs, args, world)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
         w1, w2 = (inputs[name].npu() for name in ("w1", "w2"))
@@ -346,10 +391,13 @@ def main():
             return result
 
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
+        if regression_routing:
+            report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
+            report['regression_receive_bound'] = world * args.seq
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
-        if precision:
+        def make_reference(cpu_inputs, local_x, local_dy):
             partial = run_reference(
-                inputs,
+                cpu_inputs,
                 x.device,
                 rank * args.expert_per_rank,
                 args.save_gmm1_output,
@@ -360,12 +408,16 @@ def main():
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
             if shared_weights:
-                sy = local_mlp(x, *shared_weights, reference=True)
-                sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared_weights), dy)
+                sy = local_mlp(local_x, *shared_weights, reference=True)
+                sdx, sdw1, sdw2 = torch.autograd.grad(sy, (local_x, *shared_weights), local_dy)
                 reference["y"] = (reference["y"].float() + sy.detach().cpu().float()).bfloat16()
                 reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
                 del sy, sdx, sdw1, sdw2
+            return reference
+
+        if precision:
+            reference = make_reference(inputs, x, dy)
             values = step(with_counts=True)
             report["output_sha256"] = {name: digest(value) for name, value in values.items()}
             report["bitwise_equal"] = {
@@ -401,7 +453,41 @@ def main():
                     "actual": actual.flatten()[first].item(),
                     "expected": expected.flatten()[first].item(),
                 }
-            del values, reference, partial
+            if args.reverse_check:
+                # Different X/p/dY make a stale source-replay generation visible.
+                # Keep all three autograd states alive, then reverse the backward order.
+                original = x, p, dy, leaves
+                pending = []
+                for microbatch in range(3):
+                    case = dict(inputs)
+                    if microbatch == 1:
+                        case['x'] = -inputs['x']
+                        case['p'] = inputs['p'].flip(1)
+                        case['dy'] = -inputs['dy']
+                    elif microbatch == 2:
+                        case['x'] = (inputs['x'].roll(17, 0).float() * 32).bfloat16()
+                        case['p'] = inputs['p'].roll(1, 1)
+                        case['dy'] = inputs['dy'].roll(5, 0)
+                    x, p, dy = (case[name][selection].npu().detach() for name in ('x', 'p', 'dy'))
+                    x.requires_grad_(); p.requires_grad_()
+                    leaves = (x, p, w1, w2, *shared_weights)
+                    op.x, op.topk_weights = x, p
+                    expected = reference if microbatch == 0 else make_reference(case, x, dy)
+                    output, counts = forward(with_counts=True)
+                    pending.append((microbatch, output, counts, leaves, dy, expected))
+                report['reverse_microbatches'] = []
+                for microbatch, output, counts, case_leaves, grad, expected in reversed(pending):
+                    values = dict(zip(names, (output, *torch.autograd.grad(output, case_leaves, grad)), strict=True))
+                    values['counts'] = counts
+                    checks = {name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
+                              and digest(value) == digest(expected[name]) for name, value in values.items()}
+                    report['reverse_microbatches'].append(dict(index=microbatch, bitwise_equal=checks,
+                        output_sha256={name:digest(value) for name,value in values.items()}))
+                report['reverse_microbatches_passed'] = all(all(r['bitwise_equal'].values()) for r in report['reverse_microbatches'])
+                x, p, dy, leaves = original
+                op.x, op.topk_weights = x, p
+                del pending, case, expected, output, counts, case_leaves, grad
+            del values, reference
         del inputs
         if args.microbatches and (args.skip != "performance" or args.timer):
             grouped_samples(
@@ -444,7 +530,7 @@ def main():
             report["kernel_alignment"] = "native_launch_after_rank_barrier"
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
-        passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) for r in reports)
+        passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) and r.get("reverse_microbatches_passed", True) for r in reports)
         if rank == 0:
             summary = {}
             for kind in ("event_ms", "kernel_ms", "weight_quant_ms"):

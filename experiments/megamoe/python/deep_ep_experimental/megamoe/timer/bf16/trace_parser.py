@@ -41,10 +41,11 @@ def decode(path, rank):
             p.FIXED_NAMES.index("AIV_BW_SHARED_ADD") + 1,
             len(p.FIXED_NAMES),
         )
-        or header[6:8] != [len(p.DYNAMIC_NAMES), p.METADATA_WORDS]
+        or header[6] not in (32, len(p.DYNAMIC_NAMES))
+        or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
-    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count)
+    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count, dynamic_count=header[6])
     if len(raw) != layout["elements"]:
         raise ValueError(f"{path}: training Timer size differs from header")
     phase = "forward" if header[4] == 0 else "backward"
@@ -52,7 +53,7 @@ def decode(path, rank):
     for core in range(layout["cores"]):
         group, engine, sub = core_info(core)
         slots = [(name, i, None, None) for i, name in enumerate(p.FIXED_NAMES[:fixed_count])]
-        for family, name in enumerate(p.DYNAMIC_NAMES):
+        for family, name in enumerate(p.DYNAMIC_NAMES[:header[6]]):
             count = raw[layout["counts"] + core * layout["count_stride"] + family]
             if not 0 <= count <= layout["capacity"]:
                 raise ValueError(f"rank={rank} core={core} {name}: Timer overflow ({count})")
@@ -69,7 +70,7 @@ def decode(path, rank):
             if family is not None:
                 offset = (
                     layout["metadata"]
-                    + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * p.METADATA_WORDS
+                    + ((core * header[6] + family) * layout["capacity"] + index) * p.METADATA_WORDS
                 )
                 first, second, tile, depth, columns, context, parent = raw[offset : offset + p.METADATA_WORDS]
                 mask = (1 << 32) - 1
@@ -98,6 +99,14 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
+            if header[6] > 32 and name.endswith("WAIT"):
+                task["wait_tile_detail"] = True
+                if name in ("AIC_GMM1_WAIT", "AIC_GMM2_WAIT"):
+                    task["producer_plane"] = "dispatch_rows" if name == "AIC_GMM1_WAIT" else "activation_rows"
+            if "PIPELINE_" in name and task:
+                flags = task["task_flags"]
+                task.update(coordinate_system="pipeline_flag", pipeline_section=flags & 255,
+                            producer_worker=(flags >> 8) & 255, flag_value=(flags >> 16) & 65535)
             if name == "AIV_SWIGLU" and task.get("task_flags") == 0x1000:
                 name = "AIV_SHARED_SWIGLU"
                 task["coordinate_system"] = "local_tokens"
@@ -317,7 +326,7 @@ def wave_events(detail, *, include_wait=False):
             if task not in labels:
                 labels[task] = counters[key]
                 counters[key] += 1
-            if is_wait and labels[task] != 0:
+            if is_wait and labels[task] != 0 and not args.get("wait_tile_detail"):
                 continue
             label = f"wave_{wave}_{family}_{labels[task]}"
         elif family == "AIV_COMBINE" and args.get("task_flags") == 2:

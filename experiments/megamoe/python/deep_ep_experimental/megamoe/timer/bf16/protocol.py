@@ -76,18 +76,24 @@ DYNAMIC_NAMES = [
     "AIV_BW_DP_SEND",
     "AIV_SYNC_WAIT",
     "AIC_SYNC_WAIT",
+    "AIC_PIPELINE_WAIT",
+    "AIV_PIPELINE_WAIT",
+    "AIC_PIPELINE_PUBLISH",
+    "AIV_PIPELINE_PUBLISH",
 ]
 
 
-def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES)):
+def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES), dynamic_count=len(DYNAMIC_NAMES)):
     if not 0 < cores <= 192 or cores % 3 or not 0 < capacity <= 16384:
         raise ValueError("invalid training Timer lane count or capacity")
-    items = fixed_count + len(DYNAMIC_NAMES) * capacity
+    if dynamic_count not in (32, len(DYNAMIC_NAMES)):
+        raise ValueError("unsupported training Timer dynamic family count")
+    items = fixed_count + dynamic_count * capacity
     stride = (items * 2 + 15) // 16 * 16
-    count_stride = (len(DYNAMIC_NAMES) + 15) // 16 * 16
+    count_stride = (dynamic_count + 15) // 16 * 16
     counts = HEADER_WORDS + cores * stride
     metadata = counts + cores * count_stride
-    waves = metadata + cores * len(DYNAMIC_NAMES) * capacity * METADATA_WORDS
+    waves = metadata + cores * dynamic_count * capacity * METADATA_WORDS
     wave_stride = (items + 15) // 16 * 16
     return dict(
         cores=cores,

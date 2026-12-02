@@ -26,6 +26,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
+#if !DEEPEP_MEGAMOE_W8A8_TUNED_ONLY
 template <bool IsA8W4, bool FuseGateUp = false, bool SharedFp8 = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
@@ -99,6 +100,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     }
 }
 
+#endif
 // Training uses the same Wave, selecting its pre-GMM2 route weighting.
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_w8a8_training_forward(GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR p, GM_ADDR w1,
@@ -140,6 +142,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_w8a8_training_fo
                                                                     staging, tiling, ffts_addr, timer, *shared);
 }
 
+#if !DEEPEP_MEGAMOE_W8A8_TUNED_ONLY
 // The Host pass needs only the launch signatures and shared tiling layout.
 #include "mega_moe_bf16_tiling.hpp"
 #if defined(__NPU_DEVICE__)
@@ -290,3 +293,4 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ti
             training_saved_state, dispatch_output, backward_workspace, timer, tiling);
     }
 }
+#endif // !DEEPEP_MEGAMOE_W8A8_TUNED_ONLY

@@ -70,6 +70,35 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
     )
 
 
+def test_legacy_32_family_capture_still_decodes(timer, tmp_path):
+    p = timer.p
+    layout = p.layout(3, 2, dynamic_count=32)
+    raw = array("q", [0]) * layout["elements"]
+    raw[:16] = array("q", [p.MAGIC, p.VERSION, 3, 2, 0, len(p.FIXED_NAMES), 32, 7,
+                           258, 129, 7168, 3072, 2, 4, 1, 1])
+    raw[16:18] = array("q", [100000, 120000])
+    path = tmp_path / "legacy.bin"
+    path.write_bytes(raw.tobytes())
+    events, info = timer.decode(path, 0)
+    assert len(events) == 1 and events[0]["name"] == "KERNEL_TIMING"
+    assert info["bytes"] == path.stat().st_size
+
+
+def test_pipeline_flag_identity_survives_decode(timer, tmp_path):
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True)
+    name = "AIC_PIPELINE_PUBLISH"
+    put_event(timer, raw, layout, name, 0, 102000, 103000, core=0)
+    family = timer.p.DYNAMIC_NAMES.index(name)
+    offset = layout["metadata"] + family * layout["capacity"] * 7
+    raw[offset + 5] = 6 | (3 << 8) | (1 << 16)
+    path = tmp_path / "flags.bin"
+    path.write_bytes(raw.tobytes())
+    events, _ = timer.decode(path, 2)
+    task = next(e["task"] for e in events if e["name"] == name)
+    assert (task["pipeline_section"], task["producer_worker"], task["flag_value"]) == (6, 3, 1)
+    assert task["coordinate_system"] == "pipeline_flag"
+
+
 def test_shared_activation_fragments_keep_the_physical_lane(timer, tmp_path):
     raw, layout = raw_buffer(timer, with_waves=True)
     family = timer.p.DYNAMIC_NAMES.index("AIV_SWIGLU")
@@ -113,6 +142,7 @@ def test_schema_matches_device_header(timer):
         ("DynamicTimingType", "DYNAMIC_TYPE_COUNT", timer.p.DYNAMIC_NAMES),
     ):
         body = re.search(r"enum " + enum + r"\s*\{(.*?)\};", header, re.S)[1]
+        body = re.sub(r"^\s*#(?:ifdef|endif)[^\n]*", "", body, flags=re.M)
         names = [x.split("=")[0].strip() for x in body.split(",") if x.strip() and sentinel not in x]
         assert names == expected
 
