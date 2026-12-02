@@ -1,3 +1,4 @@
+#include "w8a8_tuning_gate.hpp"
 // Copyright (c) 2026, Lu Lu
 // Modified by SimpleBright_Man 2026
 
@@ -197,7 +198,14 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t dw2Tiles = recompute ? 0 : experts * CeilDiv(CeilDiv(ffn, tile) * CeilDiv(h, tile), int64_t{groups});
     const int64_t bound =
         backward ? std::max({coreTiles + dw2Tiles, dw1Tiles, dispatchTiles}) : 2 * activationTiles + sharedTiles;
-    const int64_t capacity = AlignUp(std::max(bound + 16, int64_t{64}), int64_t{64});
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    // The requested all-flag diagnostic can produce more records than GEMM
+    // tasks. Keep the same 256MiB per-phase hard limit below.
+    const int64_t diagnosticBound = backward ? std::max(bound + 16, int64_t{768}) : bound + 16;
+#else
+    const int64_t diagnosticBound = bound + 16;
+#endif
+    const int64_t capacity = AlignUp(std::max(diagnosticBound, int64_t{64}), int64_t{64});
     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity)};
     const int64_t elements = layout.Elements(!backward || !recompute);
@@ -306,7 +314,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     if (flags + scratch) staging = torch::empty({flags + scratch}, options.dtype(torch::kUInt8));
     if (flags) staging.narrow(0, 0, flags).zero_();
 #endif
-    mega_moe_w8a8_training_forward_do(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
+    auto launch = &mega_moe_w8a8_training_forward_do;
+#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
+    if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == 32768 &&
+        local.args.f == 2560 && local.args.gateUp && !local.args.recompute &&
+        UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit,
+                     bool(local.args.mxW2.data), save_gate_up, !save_dispatched_x,
+                     dispatch_bf16, fp32_topk)) launch = &mega_moe_w8a8_training_forward_tuned_do;
+#endif
+    launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
                                       ptr(ids), ptr(p), ptr(w1), ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts),
                                       ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales), ptr(saved.routes),
                                       ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling),
