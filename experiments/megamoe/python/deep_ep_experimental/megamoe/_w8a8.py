@@ -274,7 +274,7 @@ class W8A8Function(torch.autograd.Function):
         finish_forward = None
         if sw1 is not None and external_forward is not None:
             finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
-        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner)
+        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner, placement)
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
@@ -452,12 +452,22 @@ def validate_inputs(buffer, bs, x, ids, p):
     return match
 
 
-def _shared_forward_inputs(x, w1, w2, owner):
+def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if w1 is None:
         return ()
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
     if owner.shared_precision == "mxfp8":
-        state += (*_shared_operand(w1), *_shared_operand(w2))
+        prepared = getattr(placement, "shared_weight_planes", None)
+        if prepared is None:
+            state += (*_shared_operand(w1), *_shared_operand(w2))
+        else:
+            planes, ready = prepared
+            placement.shared_weight_planes = None
+            caller = torch.npu.current_stream()
+            caller.wait_event(ready)
+            for tensor in planes:
+                tensor.record_stream(caller)
+            state += planes
     return state
 
 
@@ -521,7 +531,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 with torch.no_grad(), torch.npu.stream(stream):
                     w1.record_stream(stream)
                     w2.record_stream(stream)
-                    forward_weights = (_quantize(w1), _quantize(w2), stream.record_event())
+                    home_planes = (_quantize(w1), _quantize(w2))
+                    shared_planes = None
+                    if shared and buffer.shared_forward is None and buffer.shared_precision == "mxfp8":
+                        sw1.record_stream(stream)
+                        sw2.record_stream(stream)
+                        shared_planes = (*_shared_operand(sw1), *_shared_operand(sw2))
+                    weights_ready = stream.record_event()
+                    forward_weights = (*home_planes, weights_ready)
         except Exception as failure:
             if buffer.flexbal:
                 from ._rank_plan import rank_control
@@ -537,9 +554,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                        buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             placement.forward_weights = forward_weights
+            if shared_planes is not None:
+                placement.shared_weight_planes = (shared_planes, weights_ready)
             if timer_capture is not None:
                 timer_capture.rank_workspace = workspace
-            buffer.last_plan = placement
             buffer._sequence += 1
             if not placement.is_identity:
                 ids, experts = physical, 2 * e
@@ -552,7 +570,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
-            shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer)
+            shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, placement)
             counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, placement)[0].counts
             if finish is not None:
                 sy, _ = finish()
@@ -561,6 +579,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             # Public counts describe logical home experts, including rows a replica executed.
             totals = placement._work[:runtime.world_size * buffer.num_experts].reshape(runtime.world_size, -1)
             counts = totals[:, runtime.rank * e:(runtime.rank + 1) * e].sum(0, dtype=torch.int32)
+        if placement is not None:
+            buffer.last_plan = placement
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)
