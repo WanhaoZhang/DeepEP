@@ -20,6 +20,7 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "different-host",
         "missing-host",
         "mapping",
+        "invalid-mapping",
         "device",
         "engine",
         "bf16",
@@ -36,6 +37,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
     monkeypatch.setattr(_runtime, "_OWNERS", set())
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
+    visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible_devices)
     created = []
 
     def create(*args, bf16=False, udma_qps=0):
@@ -69,6 +72,7 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         elif case == "missing-host":
             peer[4] = 0
         elif case == "mapping":
+            assert local[6] == 7
             peer[5] += 1
         elif case == "device":
             peer[6] = 0
@@ -99,7 +103,7 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
 
     errors = {
         "missing-host": "host identity is required",
-        "mapping": "common visible-device mapping",
+        "invalid-mapping": "Invalid visible-device mapping",
         "device": "distinct local NPU",
         "engine": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
@@ -126,3 +130,11 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
                 assert len(created) == 1
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("logical_device", "visible_devices", "expected"),
+    [(0, "", 0), (0, "7", 7), (1, "4, 2", 2), (0, "0,0", -1), (2, "4,2", -1), (0, "x", -1), (0, "-1", -1)],
+)
+def test_physical_device_id(logical_device, visible_devices, expected):
+    assert _runtime._physical_device_id(logical_device, visible_devices) == expected

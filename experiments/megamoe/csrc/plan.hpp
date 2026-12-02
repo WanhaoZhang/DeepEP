@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -14,6 +15,10 @@
 #include "host_utils.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
+
+namespace MegaMoeOptimized {
+struct MegaMoeOptimizedTilingData;
+}
 
 namespace MegaMoeBF16Impl {
 struct TrainingSavedStateLayout;
@@ -41,7 +46,9 @@ class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
-         int64_t symmetric_bytes, bool w8a8_training = false, int64_t max_recv_tokens = 0);
+         int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
+         bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
+         bool w8a8_training = false, int64_t max_recv_tokens = 0);
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -49,7 +56,22 @@ public:
         c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
+        bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         const std::vector<torch::Tensor>& shared_mx = {});
+
+    void enable_compute_replay();
+    void disable_compute_replay();
+    bool compute_replay_enabled() const
+    {
+        return compute_replay_;
+    }
+    void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
+    torch::Tensor local_compute_output();
+
+    bool optimized_available() const
+    {
+        return static_cast<bool>(optimized_tiling_);
+    }
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
@@ -63,18 +85,31 @@ public:
         return workspace_.numel();
     }
 
+    torch::Tensor workspace_tensor() const
+    {
+        return workspace_;
+    }
+
 private:
     bool fits_bf16_dispatch_ = false;
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
     c10::optional<c10::Stream> training_plan_stream_;
+    std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
     torch::Tensor workspace_;
     torch::Tensor context_;
+    torch::Tensor local_buffer_;
+    torch::Tensor replay_counts_;
     uint64_t ffts_;
+    int64_t local_rows_ = 0;
+    bool requires_optimized_ = false;
+    bool compute_replay_ = false;
 };
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool w8a8_training = false, bool bf16_dispatch = false);
+                    bool require_optimized = false);
+int64_t w8a8_training_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                                  bool bf16_dispatch);
 
 // The owner lends a separate region in the same SHMEM allocation. This
 // plan outlives per-batch Wave plans and owns the backward launch epoch.

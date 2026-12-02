@@ -186,7 +186,7 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
                                   bool replay)
 {
     // Reuse the forward dimension validation and reserve space for FP32 dP.
-    (void)buffer_size(world, experts, tokens, topk, hidden, true);
+    (void)w8a8_training_buffer_size(world, experts, tokens, topk, hidden, false);
     return MegaMoeTrainW8A8::PeerLayout(world, tokens, hidden, topk, experts, 1, replay).total;
 }
 
