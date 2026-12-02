@@ -770,6 +770,15 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
 {
     const auto& s = a.shared;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    if (s.quantizeBackwardTokens) {
+        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_TOKEN_QUANT, 0, 0, s.m);
+        // The shared dHp uses H-axis dY, so this work can run while the
+        // Cubes compute dHp. SHARED_VECTOR=2 publishes the token operands.
+        TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
+        PipeBarrier<PIPE_ALL>();
+        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
+        PipeBarrier<PIPE_ALL>();
+    }
     WaitWorkers(SHARED_CUBE, 0, workers);
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
     MegaMoeSharedBF16::Activation<true>(s, worker, workers);

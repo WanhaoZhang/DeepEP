@@ -346,7 +346,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     auto dw1 = torch::empty({home, 2 * f, h}, dy.options());
     auto dw2 = torch::empty({home, h, f}, dy.options());
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
+    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && !udma_stages &&
+                                      !recompute && n % 64 == 0;
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant);
     a.shared = local.args;
     a.rank = rank_;
     a.world = world_;

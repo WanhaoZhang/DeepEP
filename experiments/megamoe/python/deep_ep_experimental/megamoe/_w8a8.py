@@ -528,9 +528,12 @@ class W8A8Function(torch.autograd.Function):
                         *_shared_operand(contiguous_dy),
                         *_shared_w1_transposed(sw1),
                         *_shared_operand(sw2[0].T),
-                        *_token_operand(source),
-                        *_token_operand(contiguous_dy),
                     )
+                    native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
+                                     and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
+                                     and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
+                    if not native_tokens:
+                        shared += (*_token_operand(source), *_token_operand(contiguous_dy))
             if capture is not None:
                 capture.begin_backward()
             if finish_shared is not None:
