@@ -46,7 +46,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
-        .def("rank_control", &BalancePlan::rank_control)
+        .def("rank_control", &BalancePlan::rank_control, py::arg("signature"), py::arg("error"),
+             py::arg("deferred") = false)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
@@ -128,7 +129,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
-             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("transpose_weight_grad") = false);
+             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("transpose_weight_grad") = false,
+             py::arg("admission") = c10::nullopt)
+        .def("finish_admission", &W8A8BackwardPlan::finish_admission, py::arg("accepted"));
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

@@ -147,7 +147,7 @@ void BalancePlan::enable_rank_planner()
                 offset + MegaMoeBalance::kRankWindowBytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
-    admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
+    admission_result_ = torch::empty({MegaMoeBalance::kMaxWorld}, context_.options().dtype(torch::kInt32));
     rank_enabled_ = true;
 }
 
@@ -165,16 +165,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
             torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
 }
 
-torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
+torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error, bool deferred)
 {
     CheckAlive();
     TORCH_CHECK(rank_enabled_, "rank planner is not initialized");
     const auto stream = c10_npu::getCurrentNPUStream();
-    moonep_control_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_), Ptr(admission_result_),
+    auto result = deferred ? torch::empty_like(admission_result_) : admission_result_;
+    moonep_control_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_), Ptr(result),
                       config_.rank, config_.baseOffset + layout_.totalBytes, signature, error);
-    Record(admission_result_);
+    Record(result);
     Record(context_);
-    return admission_result_;
+    return deferred ? result : result.narrow(0, 0, 1);
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,

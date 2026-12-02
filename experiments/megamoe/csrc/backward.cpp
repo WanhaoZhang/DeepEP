@@ -236,13 +236,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad)
+    const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad, c10::optional<torch::Tensor> admission)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
     const int64_t n = dy.size(0), r = maps.size(0);
     const bool raw = dispatch.scalar_type() == torch::kBFloat16;
     const bool recompute = compressed.empty();
+    TORCH_CHECK(!admission_pending_, "Previous W8A8 backward admission has not been resolved");
     TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 backward shape or activation limit");
@@ -322,6 +323,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
     a.transposeWeightGrad = transpose_weight_grad;
+    if (admission) {
+        TORCH_CHECK(balance_map.has_value(), "Backward device admission requires physical FlexBal slots");
+        check(*admission, {MegaMoeBalance::kMaxWorld}, torch::kInt32, "rank admission");
+        a.admission = inputAddress(*admission);
+    }
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(world_ == 8 && e == 2 * home && home > 0 && home <= 32 && h % 256 == 0 && f % 256 == 0,
@@ -364,7 +370,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.capacity = r;
     a.mapStride = mapStride;
     a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
-    a.generation = ++generation_;
+    a.generation = generation_ + 1;
     a.limit = static_cast<float>(limit);
     a.topkWeightType = p_type == torch::kFloat32;
     if (stream.unwrap() != peers_stream_) {
@@ -460,7 +466,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     deepep::megamoe::bench::AlignLaunch(stream.stream());
 #endif
     launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
+    admission_pending_ = admission.has_value();
+    if (!admission_pending_) generation_ = a.generation;
     return {dx, dp, dw1, dw2, timer};
+}
+
+void W8A8BackwardPlan::finish_admission(bool accepted)
+{
+    TORCH_CHECK(admission_pending_, "No W8A8 backward admission to resolve");
+    // A rejected device launch has not consumed any peer or gradient epochs.
+    if (accepted) ++generation_;
+    admission_pending_ = false;
 }
 
 }  // namespace deepep::megamoe

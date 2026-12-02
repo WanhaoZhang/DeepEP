@@ -127,7 +127,10 @@ public:
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
-        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad);
+        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad,
+        c10::optional<torch::Tensor> admission);
+
+    void finish_admission(bool accepted);
 
 private:
     PlatformInfo platform_;
@@ -140,6 +143,7 @@ private:
     uint32_t topk_;
     uint32_t experts_;
     uint32_t generation_ = 0;
+    bool admission_pending_ = false;
     int64_t window_bytes_ = 0;
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;

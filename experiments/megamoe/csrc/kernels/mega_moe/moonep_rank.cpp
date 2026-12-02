@@ -780,8 +780,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_ran
 #if defined(__NPU_DEVICE__)
     InitSocState();
     const auto failure = RankAdmission(peers, offset, rank, signature, nullptr, error);
-    if (get_block_idx() == 0 && get_subblockid() == 0)
-        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(result), failure);
+    if (get_block_idx() == 0 && get_subblockid() == 0) {
+        auto* status = reinterpret_cast<__gm__ int32_t*>(result);
+        // Reuse the forward publisher's device status layout. RankAdmission has
+        // already collected a single EP-wide failure in the first word.
+        WriteGmByPassDCache(status, failure);
+        for (uint32_t i = 1; i < MegaMoeBalance::kMaxWorld; ++i) WriteGmByPassDCache(status + i, int32_t{0});
+    }
 #endif
 }
 

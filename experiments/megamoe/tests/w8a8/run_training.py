@@ -27,6 +27,8 @@ def arguments():
     parser.add_argument("--flexbal", action="store_true")
     parser.add_argument("--check-rank-admission", action="store_true",
                         help="Reject one invalid rank before running the valid microbatches")
+    parser.add_argument("--check-backward-admission", action="store_true",
+                        help="Reject a different backward order on rank 3 and check that a retry is bitwise exact")
     parser.add_argument("--flexbal-fixed-owner", action="store_true")
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
@@ -476,6 +478,25 @@ def main():
                     raise AssertionError("An invalid distributed route was accepted")
                 assert op._sequence == seq and bool(sentinel.eq(3).all()) and not bool(stats.any())
             op.topk_idx = ids
+        if args.check_backward_admission:
+            if not args.flexbal or not args.fuse_shared_and_redispatch or args.microbatches < 2:
+                raise ValueError("The backward admission check requires fused FlexBal with two or more microbatches")
+            expected = {name: digest(value) for name, value in step(with_counts=True).items()}
+            first, _ = forward(microbatch=0)
+            second, _ = forward(microbatch=1)
+            epoch = op._gradient_epoch
+            try:
+                torch.autograd.grad(second if rank == 3 else first, leaves, dy)
+            except ValueError as exc:
+                assert "rank=3" in str(exc) and "microbatch order" in str(exc), str(exc)
+                report["backward_admission_error"] = str(exc)
+            else:
+                raise AssertionError("A mismatched backward order was accepted")
+            assert op._gradient_epoch == epoch
+            del first, second
+            actual = {name: digest(value) for name, value in step(with_counts=True).items()}
+            assert actual == expected
+            report["backward_admission_retry_bitwise"] = len(actual)
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq
