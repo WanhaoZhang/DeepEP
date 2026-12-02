@@ -769,7 +769,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
-                          Addr(a.w2b), Addr(a.s2b), 0, true);
+                          Addr(a.w2b), Addr(a.s2b), 0, true, 2, 16384);
         }
         if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;

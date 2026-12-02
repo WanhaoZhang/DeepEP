@@ -743,7 +743,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullFor
     const auto& w = moeWeightTensorListAddrs_;
     replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
                   params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
-                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix);
+                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix,
+                  tokenDispatchConfig_.slotBytes < 16384U ? tokenDispatchConfig_.slotBytes : 16384U);
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>

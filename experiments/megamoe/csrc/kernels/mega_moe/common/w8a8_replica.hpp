@@ -32,9 +32,13 @@ struct MxReplica {
         DataSyncBarrier<MemDsbT::ALL>();
     }
     __aicore__ inline void Move(GM_ADDR dst, GM_ADDR src, uint32_t bytes, uint32_t ub,
-                                uint32_t worker, uint32_t workers, bool localSource = false) const
+                                uint32_t worker, uint32_t workers, bool localSource = false,
+                                uint32_t scratchBytes = 1024) const
     {
-        constexpr uint32_t chunk = 1024;
+        // Keep every worker active on the short scale planes. The caller owns
+        // at least scratchBytes of UB until both DMA pipes retire this stripe.
+        const uint32_t perWorker = ((bytes + workers * 32 - 1) / (workers * 32)) * 32;
+        const uint32_t chunk = perWorker < scratchBytes ? perWorker : scratchBytes;
         LocalTensor<uint8_t> tmp(TPosition::VECCALC, ub, chunk);
         GlobalTensor<uint8_t> input, output;
         input.SetGlobalBuffer(src);
@@ -127,7 +131,8 @@ struct MxReplica {
     }
 
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
-                                GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2) const
+                                GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2,
+                                uint32_t scratchBytes = 1024) const
     {
         if (!desc) return;
         PipeBarrier<PIPE_ALL>();
@@ -145,6 +150,9 @@ struct MxReplica {
                 const uint32_t halves = !m && !backward ? 2 : 1;
                 const uint64_t plane = uint64_t(halves) * rows * depth;
                 const bool pushed = !backward && OwnerPush();
+                // Inbox readiness is per sender lane. Match Push's byte ownership
+                // when consuming a partially published stripe.
+                const uint32_t transferBytes = pushed ? 1024 : scratchBytes;
                 const auto src = pushed ? Inbox(windows[rank], m, slot - home, plane) : windows[expert / home] + base + desc[m ? kWeight2Offset : kWeight1Offset]
                                  + uint64_t(expert % home) * plane * 2;
                 const auto data = (m ? w2 : w1) + slot * plane;
@@ -159,8 +167,8 @@ struct MxReplica {
                                                             slot, row, 256, 0, 256, 256, depth, depth);
                     for (uint32_t half = 0; half < halves; ++half) {
                         const uint64_t offset = uint64_t(half * rows + row) * depth;
-                        Move(data + offset, src + offset, 256 * depth, ub, worker, workers);
-                        Move(scale + offset / 32, src + plane + offset / 32, 8 * depth, ub, worker, workers);
+                        Move(data + offset, src + offset, 256 * depth, ub, worker, workers, false, transferBytes);
+                        Move(scale + offset / 32, src + plane + offset / 32, 8 * depth, ub, worker, workers, false, transferBytes);
                     }
                     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
