@@ -90,8 +90,12 @@ private:
 
     __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
     {
+        if (!a.balanceMap) {
+            cubeGemm->RunWeightTile(params, job);
+            return;
+        }
         cubeGemm->Run(params, job);
-        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
+        if (e < a.experts / 2 && !gradientTiles_.SharedHome(e)) return;
         Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
         const auto coord = scheduler.GetBlockCoord(job);
         const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;

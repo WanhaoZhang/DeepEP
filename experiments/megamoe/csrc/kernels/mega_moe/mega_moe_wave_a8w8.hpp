@@ -38,6 +38,7 @@
 #include "stage/mega_moe_gmm1_activation.hpp"
 #include "stage/mega_moe_gmm2_combine.hpp"
 #include "stage/mega_moe_unpermute.hpp"
+#include "stage/mega_moe_w8a8_unpermute_forward.hpp"
 #include "mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeImpl {
@@ -1386,9 +1387,24 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
         {
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+#if DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE
+            if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
+                if (params_.tilingData->bs == 4096 && k_ == 7168 && params_.tilingData->hiddenDim == 5120 &&
+                    params_.tilingData->topK == 8 && worldSize_ == 8 && moeExpertPerRank_ == 8 && sharedMX_ &&
+                    params_.workspaceInfo.savedRoutesPtr != nullptr) {
+                    UnpermuteW8A8Pipelined(tokenUnpermuteConfig_, commonConfig_, params_);
+                } else {
+                    UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+                    UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+                        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+                }
+            } else
+#endif
+            {
             UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
             UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
                 tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+            }
         }
     }
     // 恢复入口时保存的溢出模式。

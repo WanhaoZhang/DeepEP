@@ -291,9 +291,27 @@ def build_configuration(environment=None):
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
+    timer_detail = env.get("DEEPEP_MEGAMOE_TIMER_DETAIL", "OFF")
+    if timer_detail not in {"ON", "OFF"} or (timer_detail == "ON" and timer != "ON"):
+        raise RuntimeError("DEEPEP_MEGAMOE_TIMER_DETAIL requires MegaMoE TIMER=ON")
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
+    pipelined_unpermute = env.get("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE", "0")
+    if pipelined_unpermute not in ("0", "1"):
+        raise RuntimeError("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE must be 0 or 1")
+    w8a8_tuning = {}
+    for name, choices in {
+        "INDEPENDENT_SCALE": (0, 1), "DATA_STAGES": (2, 3),
+        "SCALE_K_BLOCKS": (2, 4, 8, 16), "WEIGHT_ORDER": tuple(range(9)), "FORWARD_ORDER": tuple(range(9)),
+        "PERSISTENT_WGRAD": (0, 1), "WEIGHT_PREFETCH": (0, 1),
+    }.items():
+        value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(choices[0]))
+        if value not in {str(x) for x in choices}:
+            raise RuntimeError("Invalid DEEPEP_MEGAMOE_W8A8_" + name)
+        w8a8_tuning[name] = int(value)
+    if w8a8_tuning["WEIGHT_PREFETCH"] and not w8a8_tuning["INDEPENDENT_SCALE"]:
+        raise RuntimeError("DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH requires INDEPENDENT_SCALE=1")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -366,7 +384,10 @@ def build_configuration(environment=None):
     result["megamoe"] = {
         "enabled": megamoe_enabled,
         "timer": timer == "ON",
+        "timer_detail": timer_detail == "ON",
         "bf16_forward_schedule": forward_schedule,
+        "w8a8_pipelined_unpermute": pipelined_unpermute,
+        "w8a8_tuning": w8a8_tuning,
     }
     if megamoe_enabled:
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
@@ -561,7 +582,11 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]
+        arguments.append(f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}")
         arguments.append(f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}")
+        arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE={megamoe.get('w8a8_pipelined_unpermute', '0')}")
+        for name, value in megamoe.get("w8a8_tuning", {}).items():
+            arguments.append(f"-DDEEPEP_MEGAMOE_W8A8_{name}={value}")
         if ep_gmm_fused:
             arguments.extend(
                 [

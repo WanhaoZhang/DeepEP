@@ -610,6 +610,23 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
 
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc,
+            Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape),
+            mLoc / config.tileM);
+#endif
+        typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                                                   Get<K_VALUE>(actualShape), 0};
+
+        auto gmBlockB = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
+                                          Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+        auto gmBlockScaleB =
+            workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+        auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
+                                          Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
+#endif
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
@@ -620,16 +637,20 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
         }
 
-        typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
-                                                   Get<K_VALUE>(actualShape), 0};
-
-        auto gmBlockB = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
-                                          Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-        auto gmBlockScaleB =
-            workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
-        auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
-                                          Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        const uint32_t next = loopIdx + config.blockNum;
+        if (next < tileNum) {
+            const auto coord = workSet.scheduler.GetBlockCoord(next);
+            const auto actual = workSet.scheduler.GetBlockShape(coord);
+            auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(coord), Get<N_VALUE>(coord)),
+                Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(coord)),
+                Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
+            typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
+            blockMmad.PrefetchWeight(b, sb, shape);
+        }
+#endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);

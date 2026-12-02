@@ -7,6 +7,7 @@
 #include "catlass/detail/alignment.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "block_mmad_mx.hpp"
+#include "w8a8_tuning.hpp"
 
 namespace MegaMoeImpl::GmmKernel {
 
@@ -51,10 +52,13 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
+    using Policy = std::conditional_t<DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE,
+        MegaMoeTrainW8A8::TunedMxPolicy, Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>>;
     using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
-    using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
+    using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy,
+        Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename TileCopy::LayoutTagL1A>,
+        bool(DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE), 2, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH)>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
     uint32_t k_ = 0;
@@ -88,21 +92,58 @@ public:
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {
+        if (n_ != AscendC::Std::get<1>(shape) || k_ != AscendC::Std::get<2>(shape))
+            block_.DiscardWeightPrefetch();
         n_ = AscendC::Std::get<1>(shape);
         k_ = AscendC::Std::get<2>(shape);
+    }
+
+    template <class TB, class TSB>
+    __aicore__ inline void PrefetchWeight(TB& b, TSB& sb, const BlockShape& shape)
+    {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        if ((n_ == 7168 && k_ == 2560) || (n_ == 5120 && k_ == 7168)) {
+            const uint32_t cols = AscendC::Std::get<1>(shape);
+            const uint32_t k = AscendC::Std::get<2>(shape);
+            if (cols != 256 || k != k_) return;
+            const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
+            auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
+            auto sv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
+            auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
+            auto st = tla::GetTile(sv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
+            block_.PrefetchWeight(bt, st, cols, k);
+        }
+#endif
     }
 
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
     {
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+        // Specialize only the parent strides and loop trip count. The actual
+        // M/N tile, each K128 MMAD and its accumulation order are unchanged.
+        if (AscendC::Std::get<0>(shape) == 256 && AscendC::Std::get<1>(shape) == 256 &&
+            AscendC::Std::get<2>(shape) == k_) {
+            if (n_ == 7168 && k_ == 2560) { RunFixed<7168, 2560>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 5120 && k_ == 7168) { RunFixed<5120, 7168>(a,b,sa,sb,c,shape); return; }
+        }
+#endif
+        RunFixed<0, 0>(a,b,sa,sb,c,shape);
+    }
+
+    template <uint32_t FixedN, uint32_t FixedK, class TA, class TB, class TSA, class TSB, class TC>
+    __aicore__ inline void RunFixed(TA& a, TB& b, TSA& sa, TSB& sb, TC& c, const BlockShape& shape)
+    {
+        const uint32_t parentK = FixedK ? FixedK : k_;
+        const uint32_t parentN = FixedN ? FixedN : n_;
         const uint32_t rows = AscendC::Std::get<0>(shape);
         const uint32_t cols = AscendC::Std::get<1>(shape);
-        const uint32_t k = AscendC::Std::get<2>(shape);
-        const uint32_t scaleK = ::CeilDiv(k_, 64U) * 2U;
-        auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, k_));
-        auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
+        const uint32_t k = FixedK ? FixedK : AscendC::Std::get<2>(shape);
+        const uint32_t scaleK = ::CeilDiv(parentK, 64U) * 2U;
+        auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, parentK));
+        auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(parentK, parentN));
         auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, scaleK));
-        auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, n_));
+        auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, parentN));
         auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
         auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
         auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, scaleK));
@@ -114,7 +155,7 @@ public:
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
             block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
         } else {
-            auto cv = GlobalView<C>(c, tla::MakeLayout<C, Row>(rows, n_));
+            auto cv = GlobalView<C>(c, tla::MakeLayout<C, Row>(rows, parentN));
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
             block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
         }

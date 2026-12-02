@@ -84,12 +84,27 @@ DYNAMIC_NAMES = [
     "AIV_REPLICA_W2",
     "AIV_OWNER_W1_PUSH",
     "AIV_OWNER_W2_PUSH",
+    "AIC_PIPELINE_WAIT",
+    "AIV_PIPELINE_WAIT",
+    "AIC_PIPELINE_PUBLISH",
+    "AIV_PIPELINE_PUBLISH",
 ]
+
+
+def dynamic_names(count):
+    # Upstream detail captures append four families directly to the base 32.
+    if count == 36:
+        return DYNAMIC_NAMES[:32] + DYNAMIC_NAMES[-4:]
+    if count not in (32, DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"),
+                     DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT"), len(DYNAMIC_NAMES)):
+        raise ValueError("unsupported training Timer dynamic family count")
+    return DYNAMIC_NAMES[:count]
 
 
 def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES), dynamic_count=len(DYNAMIC_NAMES)):
     if not 0 < cores <= 192 or cores % 3 or not 0 < capacity <= 16384:
         raise ValueError("invalid training Timer lane count or capacity")
+    dynamic_names(dynamic_count)
     items = fixed_count + dynamic_count * capacity
     stride = (items * 2 + 15) // 16 * 16
     count_stride = (dynamic_count + 15) // 16 * 16

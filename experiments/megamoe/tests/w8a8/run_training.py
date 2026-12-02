@@ -23,7 +23,7 @@ def arguments():
         ("loops", 20),
     ):
         parser.add_argument("--" + field, type=int, default=default)
-    parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced"), default="balanced")
+    parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced", "rank-balanced-random", "rank-balanced-empty", "rank-balanced-tails"), default="balanced")
     parser.add_argument("--flexbal", action="store_true")
     parser.add_argument("--check-rank-admission", action="store_true",
                         help="Reject one invalid rank before running the valid microbatches")
@@ -74,6 +74,7 @@ def arguments():
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
+    parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
         type=int,
@@ -88,6 +89,8 @@ def arguments():
         args.shared_expert, args.shared_backward, args.save_dispatched_x = "fused", "fused", False
     if args.timer and not args.microbatches:
         args.microbatches = 3
+    if args.reverse_check and args.skip == "precision":
+        parser.error("--reverse-check requires precision validation")
     if args.microbatches < 0:
         parser.error("--microbatches must be nonnegative")
     if args.framework_rebuild and args.save_dispatched_x:
@@ -136,6 +139,41 @@ def kernel_samples(step, warmup, loops, path, microbatches=1):
     return samples
 
 
+def regression_routes(inputs, args, world):
+    """Random expert counts with a provable per-rank receive bound.
+
+    One selected expert per rank preserves EP8/TopK8 and the frozen32768-row
+    receive allocation while exercising expert skew, empty experts and tails.
+    """
+    import torch
+    if args.topk != world or args.expert_per_rank != 8:
+        raise ValueError("Rank-balanced regression routes require TopK=EP and8 local experts")
+    rows = world * args.seq
+    generator = torch.Generator().manual_seed(args.seed + 81273)
+    local = torch.randint(8, (rows, world), generator=generator)
+    if args.routing_mode == 'rank-balanced-empty':
+        local.remainder_(7)
+    elif args.routing_mode == 'rank-balanced-tails':
+        counts = [0, 1, 31, 32, 63, 64, 127, rows - 318]
+        if counts[-1] < 0: raise ValueError('Tail routing requires at least318 global tokens')
+        values = torch.repeat_interleave(torch.arange(8), torch.tensor(counts))
+        for peer in range(world): local[:, peer] = values[torch.randperm(rows, generator=generator)]
+    ids = local + torch.arange(world)[None, :] * args.expert_per_rank
+    order = torch.rand((rows, world), generator=generator).argsort(1)
+    ids = ids.gather(1, order).to(torch.int32)
+    counts = torch.bincount(ids.long().flatten(), minlength=world * args.expert_per_rank)
+    received = counts.reshape(world, args.expert_per_rank).sum(1)
+    if args.max_recv_tokens is not None and int(received.max()) > args.max_recv_tokens:
+        raise ValueError('Regression routes exceed the declared receive allocation')
+    inputs['ids'] = ids
+    inputs['all_counts'] = counts
+    inputs['source_to_destination_rows'] = torch.stack([
+        torch.bincount(part.long().flatten() // args.expert_per_rank, minlength=world)
+        for part in ids.split(args.seq)
+    ])
+    return inputs
+
+
 def main():
     args = arguments()
     # Run the public wheel with the same CPU input snapshots and route combine as the BF16 device suite.
@@ -165,7 +203,14 @@ def main():
     op = None
     weight_hooks = ExitStack()
     try:
+        regression_routing = args.routing_mode.startswith('rank-balanced-')
+        routing_mode = args.routing_mode
+        if regression_routing: args.routing_mode = 'balanced'
         inputs = make_inputs(args, rank, world, global_tokens=precision)
+        args.routing_mode = routing_mode
+        if regression_routing:
+            if not precision: raise ValueError('Rank-balanced regression requires precision mode')
+            regression_routes(inputs, args, world)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
         w1, w2 = (inputs[name].npu() for name in ("w1", "w2"))
@@ -424,6 +469,9 @@ def main():
                     raise AssertionError("An invalid distributed route was accepted")
                 assert op._sequence == seq and bool(sentinel.eq(3).all()) and not bool(stats.any())
             op.topk_idx = ids
+        if regression_routing:
+            report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
+            report['regression_receive_bound'] = world * args.seq
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
 
         def check_microbatch(values, placement, check):
@@ -520,19 +568,39 @@ def main():
 
         if precision:
             n_batches = len(route_batches) if route_batches is not None else 1
+            original = inputs, x, p, dy, leaves
+            if args.reverse_check:
+                n_batches = max(3, n_batches)
             pending = []
             for mb in range(n_batches):
-                y, counts = forward(with_counts=True, microbatch=mb)
-                pending.append((y, counts, op.last_plan if args.flexbal else None))
+                batch = mb % len(route_batches) if route_batches is not None else 0
+                inputs = dict(original[0])
+                if args.reverse_check and mb:
+                    cpu = original[0]
+                    inputs["x"] = -cpu["x"] if mb == 1 else (cpu["x"].roll(17, 0).float() * 32).bfloat16()
+                    inputs["p"] = cpu["p"].flip(1) if mb == 1 else cpu["p"].roll(1, 1)
+                    inputs["dy"] = -cpu["dy"] if mb == 1 else cpu["dy"].roll(5, 0)
+                    x, p, dy = (inputs[name][selection].npu().detach() for name in ("x", "p", "dy"))
+                    x.requires_grad_()
+                    p.requires_grad_()
+                    leaves = (x, p, w1, w2, *shared_weights)
+                    op.x, op.topk_weights = x, p
+                if route_batches is not None:
+                    inputs["ids"] = route_batches[batch].flatten(0, 1)
+                y, counts = forward(with_counts=True, microbatch=batch)
+                pending.append((y, counts, op.last_plan if args.flexbal else None, inputs, x, p, dy, leaves))
             checks = [{} for _ in pending]
             for mb in reversed(range(n_batches)):
-                y, counts, placement = pending.pop()
+                y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
                 gradients = torch.autograd.grad(y, leaves, dy)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
-                if route_batches is not None:
-                    inputs["ids"] = route_batches[mb].flatten(0, 1)
                 check_microbatch(actual, placement, checks[mb])
                 del y, counts, gradients, actual
+            inputs, x, p, dy, leaves = original
+            op.x, op.topk_weights = x, p
+            if args.reverse_check:
+                report["reverse_microbatches"] = checks
+                report["reverse_microbatches_passed"] = all(all(v["bitwise_equal"].values()) for v in checks)
             report.update(checks[0])
             if n_batches > 1:
                 report["microbatch_checks"] = checks
@@ -580,7 +648,7 @@ def main():
             report["kernel_alignment"] = "native_launch_after_rank_barrier"
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
-        passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) for r in reports)
+        passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) and r.get("reverse_microbatches_passed", True) for r in reports)
         if rank == 0:
             if args.timer and world == 8:
                 from experiments.megamoe.tests.w8a8.merge_rank_traces import export

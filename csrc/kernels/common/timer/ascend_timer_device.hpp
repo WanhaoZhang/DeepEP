@@ -68,6 +68,34 @@ public:
 #endif
     }
 
+    // Diagnostic scopes must restore the enclosing tile's metadata. This does
+    // not change its active span, counters, or synchronization state.
+    struct MetadataContext {
+        int expert, nTile, source;
+        uint32_t slice, row, rows, tileM, tileN, kStart, kCount, nStart, nCount, flags;
+    };
+    __aicore__ inline int PhysicalCoreId() const { return coreId_; }
+    __aicore__ inline MetadataContext SaveMetadataContext() const
+    {
+        return {expert_, nTile_, sourceRank_, sliceRow_, rowStart_, rows_, tileM_, tileN_,
+                kStart_, kCount_, nStart_, nCount_, taskFlags_};
+    }
+    __aicore__ inline void RestoreMetadataContext(const MetadataContext& c)
+    {
+        expert_ = c.expert; nTile_ = c.nTile; sourceRank_ = c.source;
+        sliceRow_ = c.slice; rowStart_ = c.row; rows_ = c.rows;
+        tileM_ = c.tileM; tileN_ = c.tileN; kStart_ = c.kStart; kCount_ = c.kCount;
+        nStart_ = c.nStart; nCount_ = c.nCount; taskFlags_ = c.flags;
+    }
+    __aicore__ inline void SetScopedTask(int expert, uint32_t row, uint32_t rows, uint32_t n,
+                                       uint32_t cols, uint32_t depth, uint32_t flags)
+    {
+        SetSlice(expert, row, rows);
+        SetTaskShape(256, 256, 0, depth, cols);
+        SetTaskContext(-1, flags);
+        nStart_ = n; nTile_ = n == uint32_t(-1) ? -1 : int(n / 256);
+    }
+
     __aicore__ inline void SetTaskShape(uint32_t tileM, uint32_t tileN, uint32_t kStart = 0, uint32_t kCount = 0,
                                         uint32_t nCount = 0)
     {

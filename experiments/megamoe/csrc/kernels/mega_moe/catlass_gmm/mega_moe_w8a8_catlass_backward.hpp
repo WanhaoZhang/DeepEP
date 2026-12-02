@@ -14,6 +14,9 @@
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/layout/layout.hpp"
 #include "tla/layout.hpp"
+#include "block_mmad_mx.hpp"
+#include "w8a8_tuning.hpp"
+#include "../common/mega_moe_weight_swizzle.hpp"
 
 namespace MegaMoeTrainW8A8 {
 using Arch = Catlass::Arch::Ascend950;
@@ -66,16 +69,43 @@ using Mmad = Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, Data, Data, Outp
 using Scheduler = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 using Gemm = Catlass::Gemm::Kernel::MxMatmulTla<Mmad, void, Scheduler>;
 
+__aicore__ inline Catlass::GemmCoord WeightBlockCoord(const Catlass::GemmCoord& shape, uint32_t job)
+{
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER
+    if (shape.k() == 4096 && ((shape.m() == 5120 && shape.n() == 7168) ||
+                              (shape.m() == 7168 && shape.n() == 2560))) {
+        constexpr uint32_t variant = DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER - 1;
+        const auto coord = SwizzleWeightTile(job, (shape.m() + 255) / 256, (shape.n() + 255) / 256,
+                                             variant < 4 ? 4 : 8, bool(variant & 1), bool(variant & 2));
+        return {coord.m, coord.n, 0};
+    }
+#endif
+    return Scheduler(shape, Catlass::MatrixCoord{256U, 256U}).GetBlockCoord(job);
+}
+
 // One resource/TPipe and MMAD instance for the lifetime of the MIX kernel.
 // Constructing/destroying a TPipe after cross-core publication resets shared
 // execution state; ordinary W8A8 constructs its resources before routing.
 class FullKGemm {
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+    Catlass::Gemm::Block::MegaMoeResource scratch_;
+    using ActiveMmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<TunedMxPolicy, L1, L0, Data, Data, Output, void, Copy,
+        Catlass::Gemm::Tile::TileMmadTla<Arch, Data, typename Copy::LayoutTagL1A>, true, 2>;
+    ActiveMmad mm;
+#else
     Mmad mm;
+#endif
 
 public:
-    __aicore__ inline explicit FullKGemm(Catlass::Arch::Resource<Arch>& resource) : mm(resource) {}
+    __aicore__ inline explicit FullKGemm(Catlass::Arch::Resource<Arch>& resource)
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+        : mm(scratch_) {}
+#else
+        : mm(resource) {}
+#endif
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
-                               uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0)
+                               uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
+                               uint32_t lastJob = 0xffffffffU, bool weightOrder = false)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -104,10 +134,12 @@ public:
         // The whole-matrix compatibility path retains its phase reset.
         if (singleJob == 0xffffffffU) mm.RestoreStatus();
         const uint32_t first = singleJob == 0xffffffffU ? AscendC::GetBlockIdx() : singleJob;
-        const uint32_t end = singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1;
+        const uint32_t end = lastJob != 0xffffffffU ? lastJob :
+                            (singleJob == 0xffffffffU ? scheduler.GetCoreLoops() : singleJob + 1);
         for (uint32_t job = first; job < end; job += AscendC::GetBlockNum()) {
             auto coord =
-                explicitM == 0xffffffffU ? scheduler.GetBlockCoord(job) : Catlass::GemmCoord{explicitM, explicitN, 0};
+                explicitM == 0xffffffffU ? (weightOrder ? WeightBlockCoord(p.problemShape, job) :
+                    scheduler.GetBlockCoord(job)) : Catlass::GemmCoord{explicitM, explicitN, 0};
             auto shape = scheduler.GetActualBlockShape(coord);
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
@@ -123,10 +155,25 @@ public:
         // UNIT_FLAG. Whole-matrix users retain the original completion fence.
         if (singleJob == 0xffffffffU) AscendC::PipeBarrier<PIPE_ALL>();
     }
+    __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job)
+    {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER
+        Run(p, job, 0xffffffffU, 0, job + 1, true);
+#else
+        Run(p, job);
+#endif
+    }
+    __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first)
+    {
+        const uint32_t jobs = ((p.problemShape.m() + 255) / 256) * ((p.problemShape.n() + 255) / 256);
+        Run(p, first, 0xffffffffU, 0, jobs, true);
+    }
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0) {}
+    __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t) {}
+    __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t) {}
 };
 using KernelGemm = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm, VectorNoGemm>;
 

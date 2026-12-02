@@ -48,12 +48,20 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
     } else {
         SyncFunc<HardEvent::MTE3_S>();
     }
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
+#endif
     WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
 }
 
 __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
 {
     auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    // Already-ready dependencies have zero blocking time and need no interval.
+    if (ReadGmByPassDCache(ptr) >= int32_t(value)) return;
+    MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
+#endif
     while (ReadGmByPassDCache(ptr) < int32_t(value)) {
         const uint64_t begin = GetSystemCycle();
         while (GetSystemCycle() - begin < 64) {
@@ -335,7 +343,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
         const uint32_t k = (Rows(dw2Donor_) + 63) / 64 * 64;
         const auto params = MakeDw2Params(dw2Donor_, k);
         Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
-        const auto coord = scheduler.GetBlockCoord(dw2Job_), shape = scheduler.GetActualBlockShape(coord);
+        const auto coord = WeightBlockCoord(params.problemShape, dw2Job_), shape = scheduler.GetActualBlockShape(coord);
         MegaMoeTrainTimerPassiveScope tile(timer_, MegaMoeTrainTimer::AIC_BW_DW2, dw2Donor_, coord.m() * 256, shape.m(),
                                            coord.n() * 256, 256, 256, k, shape.n());
         RunGradientJob(params, dw2Job_, dw2Donor_, 1);
@@ -519,7 +527,8 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                                 Catlass::MatrixCoord{256U, 256U});
             if (dw1Job_ < scheduler.GetCoreLoops()) {
                 if (DzStripes()) {
-                    const uint32_t stripe = scheduler.GetBlockCoord(dw1Job_).m() % DzStripes();
+                    const uint32_t stripe = WeightBlockCoord(
+                        Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() % DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
                 } else {
@@ -558,11 +567,14 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw1Params(uint32_t expert, uint32
 
 __aicore__ inline void FusedTrain::RunReadyDw1Tile()
 {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
+#endif
     const uint32_t e = dw1Expert_, k = (Rows(e) + 63) / 64 * 64;
     uint32_t row = 0, column = 0, rows = 0, columns = 0;
     if (timer_ != nullptr) {
         Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
-        const auto coord = scheduler.GetBlockCoord(dw1Job_);
+        const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, dw1Job_);
         const auto shape = scheduler.GetActualBlockShape(coord);
         row = coord.m() * 256;
         column = coord.n() * 256;
@@ -613,11 +625,21 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 const auto params = MakeDw2Params(e, k);
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
-                if (partial || a.balanceMap) {
+                if (a.balanceMap) {
                     const uint32_t first = partial ? dw2Job_ : GetBlockIdx();
                     for (uint32_t job = first; job < jobs; job += GetBlockNum()) RunGradientJob(params, job, e, 1);
+                } else if (partial) {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
+                    cubeGemm->RunWeightRange(params, dw2Job_);
+#else
+                    for (uint32_t job = dw2Job_; job < jobs; job += GetBlockNum()) cubeGemm->Run(params, job);
+#endif
                 } else {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
+                    cubeGemm->RunWeightRange(params, GetBlockIdx());
+#else
                     cubeGemm->Run(params);
+#endif
                 }
                 SetFlag<HardEvent::FIX_S>(7);
                 WaitFlag<HardEvent::FIX_S>(7);
@@ -658,7 +680,16 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        for (; dw1Job_ < scheduler.GetCoreLoops(); dw1Job_ += GetBlockNum()) RunGradientJob(params, dw1Job_, dw1Expert_, 0);
+#if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
+        if (!a.balanceMap && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 && a.ffn == 2560 && a.experts == 8) {
+            cubeGemm->RunWeightRange(params, dw1Job_);
+            dw1Job_ = scheduler.GetCoreLoops();
+        } else
+#endif
+        {
+            for (; dw1Job_ < scheduler.GetCoreLoops(); dw1Job_ += GetBlockNum())
+                RunGradientJob(params, dw1Job_, dw1Expert_, 0);
+        }
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
     }
