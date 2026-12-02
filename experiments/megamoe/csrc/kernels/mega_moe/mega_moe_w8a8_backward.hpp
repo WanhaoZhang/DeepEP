@@ -272,15 +272,23 @@ private:
     __aicore__ inline void RecomputeGateUp();
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
-    uint32_t dw2Donor_ = 0;
+    // FlexBal stores replicas in the second half. Visit that half first on
+    // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
+    uint32_t firstBackwardExpert_ = 0;
+    __aicore__ inline uint32_t BackwardExpert(uint32_t visit) const
+    {
+        const uint32_t e = firstBackwardExpert_ + visit;
+        return e < a.experts ? e : e - a.experts;
+    }
+    uint32_t dw2DonorVisit_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
     __aicore__ inline Gemm::Params MakeDw2Params(uint32_t e, uint32_t k) const;
-    __aicore__ inline bool CanBorrowDw2(uint32_t currentExpert);
-    __aicore__ inline void WaitDhpInput(uint32_t e, uint32_t row, uint32_t rows);
+    __aicore__ inline bool CanBorrowDw2(uint32_t visit);
+    __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
     __aicore__ inline void PrepareDExpert(uint32_t e);
-    __aicore__ inline bool SendNextDxTile(uint32_t& expert, uint32_t& sequence, bool wait);
+    __aicore__ inline bool SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait);
     __aicore__ inline void ComputeDBTiles();
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert);
