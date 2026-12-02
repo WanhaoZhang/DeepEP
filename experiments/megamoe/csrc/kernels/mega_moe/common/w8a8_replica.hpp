@@ -20,9 +20,13 @@ struct MxReplica {
         return reinterpret_cast<__gm__ int32_t*>(desc[kReady]) +
                ((matrix * desc[kPhysicalExperts] + slot) * desc[kAicWorkers] + worker) * kReadyLineInts;
     }
+    __aicore__ inline bool IsReplicaSlot(uint32_t slot) const
+    {
+        return desc && slot >= desc[kHomeExperts];
+    }
     __aicore__ inline void Wait(uint32_t matrix, uint32_t slot, uint32_t stripes) const
     {
-        if (!desc || slot < desc[kHomeExperts]) return;
+        if (!IsReplicaSlot(slot)) return;
         for (uint32_t w = 0; w < desc[kAicWorkers]; ++w)
             while (ReadGmByPassDCache(Line(matrix, slot, w)) < int32_t(stripes)) {}
         DataSyncBarrier<MemDsbT::ALL>();

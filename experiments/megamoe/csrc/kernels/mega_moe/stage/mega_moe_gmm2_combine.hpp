@@ -640,7 +640,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
         const uint32_t next = loopIdx + config.blockNum;
-        if (next < tileNum) {
+        // A future replica stripe may still be in flight. Its own iteration
+        // waits for publication before the current-tile L1 prefetch.
+        if (next < tileNum && !gmmAddrInfo.replica.IsReplicaSlot(gmmAddrInfo.replicaSlot)) {
             const auto coord = workSet.scheduler.GetBlockCoord(next);
             const auto actual = workSet.scheduler.GetBlockShape(coord);
             auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(coord), Get<N_VALUE>(coord)),
