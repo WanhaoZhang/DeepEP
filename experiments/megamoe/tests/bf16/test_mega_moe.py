@@ -26,6 +26,8 @@ import traceback
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
 from accuracy import check_accuracy, combine_baseline, prepare_references
 from perf_compare import group_performance, fused_forward, measure, performance_summary, summarize_event_rounds
 
@@ -162,6 +164,10 @@ def parse_args(argv=None):
         help="Save each rank's complete dTopK tensor on CPU for offline bitwise comparison",
     )
     parser.add_argument(
+        "--kernel-benchmark", choices=("host", "device"),
+        help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
+    )
+    parser.add_argument(
         "--profile-forward-kernel",
         action="store_true",
         help="Profile training forward in a separate pass and report device kernel P50/P95",
@@ -231,6 +237,8 @@ def parse_args(argv=None):
         parser.error("--inference supports accuracy and performance; the training backward Timer requires training")
     if args.bitwise and args.skip == "precision":
         parser.error("--bitwise requires precision")
+    if args.kernel_benchmark and args.inference:
+        parser.error("--kernel-benchmark requires training")
     if args.profile_forward_kernel and (args.inference or args.skip == "performance"):
         parser.error("--profile-forward-kernel requires training performance")
     if args.save_topk_grad and args.inference:
@@ -374,6 +382,8 @@ def launch_options(args):
         argv.append("--tensor-hashes")
     if args.save_topk_grad:
         argv.append("--save-topk-grad")
+    if getattr(args, "kernel_benchmark", None):
+        argv.extend(("--kernel-benchmark", args.kernel_benchmark))
     if args.profile_forward_kernel:
         argv.append("--profile-forward-kernel")
     if args.atk:
@@ -593,6 +603,13 @@ def suite_performance_summary(cases, args):
             perf = result["ranks"][0]["performance"]
         except (OSError, KeyError, IndexError, ValueError):
             continue
+        if perf.get("kernel_alignment"):
+            stats = result["ep_performance"]
+            rows.append(
+                f"[KERNEL] {record['id']} forward={stats['forward_kernel_ms']['median']:.3f} ms "
+                f"backward={stats['backward_kernel_ms']['median']:.3f} ms"
+            )
+            continue
         config = record["config"]
         speeds = perf.get("baseline", {}).get("speedup") or {}
         mfu = perf.get("mfu", {})
@@ -616,8 +633,8 @@ def suite_performance_summary(cases, args):
             f"{mfu_cell:<12}"
             f"{floor_cell:<20}" + (f"{overhead:>+12.2f}" if overhead is not None else f"{'--':>12}")
         )
-    if not rows:
-        return []
+    if not rows or getattr(args, "kernel_benchmark", None):
+        return rows
     header = (
         f"[SUMMARY] {len(rows)} shapes @ EP{len(args.devices)} save={args.save_gmm1_output} "
         f"warmup={args.warmup} loops={args.loops} (rank 0 median)"
@@ -1320,6 +1337,8 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
     x, ids, p, w1, w2, dy = tensors
 
     def snapshot():
+        if args.kernel_benchmark:
+            finish_previous(dist.group.WORLD)
         for leaf in (x, p, w1, w2):
             leaf.grad = None
         y, counts = fused_forward(
@@ -1334,6 +1353,8 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             swiglu_limit=args.swiglu_limit,
             api=args.api,
         )
+        if args.kernel_benchmark:
+            finish_previous(dist.group.WORLD)
         y.backward(dy)
         torch.npu.synchronize()
         return {
@@ -1341,14 +1362,22 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             for name, value in dict(y=y, counts=counts, dx=x.grad, dp=p.grad, dw1=w1.grad, dw2=w2.grad).items()
         }
 
-    dist.barrier()
-    plain = snapshot()
-    dist.barrier()
+    from contextlib import nullcontext
+    from training_kernel_benchmark import device_entry, finish_previous
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
-    with TimerCapture(op, enabled=rank in ranks) as capture:
-        timed = snapshot()
+    if args.kernel_benchmark == "device":
+        with device_entry("host"):
+            host_result = snapshot()
+    with device_entry(args.kernel_benchmark) if args.kernel_benchmark else nullcontext():
+        dist.barrier()
+        plain = snapshot()
+        dist.barrier()
+        with TimerCapture(op, enabled=rank in ranks) as capture:
+            timed = snapshot()
     checks = {name: plain[name] == timed[name] for name in plain}
+    if args.kernel_benchmark == "device":
+        checks.update({f"entry_{name}": plain[name] == host_result[name] for name in plain})
     capture.export(output / "timer", parse=False)
     dist.barrier()
     if rank == 0:

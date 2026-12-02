@@ -399,6 +399,21 @@ def measure(op, tensors, capacity, args, mode, output):
         y.backward(dy)
         return y, counts
 
+    if getattr(args, "kernel_benchmark", None):
+        from training_kernel_benchmark import profile_calls
+
+        names = {"forward": "mega_moe_bf16_forward", "backward": "mega_moe_bf16_backward"}
+        samples = profile_calls(
+            lambda: megamoe_forward()[0], lambda y: y.backward(dy), names, args,
+            output / f"rank_{rank}_profiler.json", dist.group.WORLD,
+        )
+        _, counts = megamoe_forward(collect_counts=True)
+        return {
+            "operator": "megamoe_bf16",
+            "kernel_alignment": args.kernel_benchmark,
+            **{f"{scope}_kernel_ms": event_stats(times) for scope, times in samples.items()},
+        }, counts
+
     stage(f"scopes start warmup={args.warmup} loops={args.loops}")
     megamoe = {}
     host_forward = []
@@ -544,6 +559,8 @@ def summarize_event_rounds(reports):
     from deep_ep_experimental.megamoe.performance import summarize_rounds
 
     runs = [r["performance"] for r in reports]
+    if runs[0].get("kernel_alignment"):
+        return {}
     groups = {"megamoe": runs}
     if all(run["baseline"].get("status") == "RUN" for run in runs):
         groups["bigop"] = [run["baseline"] for run in runs]
@@ -564,6 +581,12 @@ def performance_summary(reports):
     """
     first = reports[0]
     perf = first["performance"]
+    if perf.get("kernel_alignment"):
+        stats = group_performance(reports)
+        return [
+            f"[KERNEL] {scope} rank-max P50 {stats[scope + '_kernel_ms']['median']:.3f} ms"
+            for scope in ("forward", "backward")
+        ]
     baseline = perf.get("baseline", {})
     speeds = baseline.get("speedup") or {}
     base_mfu = baseline.get("mfu") or {}
@@ -630,7 +653,8 @@ def group_performance(reports):
         summary["kernel_rank_min_mean_ms"] = statistics.mean(
             min(values) for values in zip(*(p["forward_ms"]["samples"] for p in per_rank), strict=True)
         )
-    if "forward_kernel_ms" in per_rank[0]:
-        rounds = zip(*(p["forward_kernel_ms"]["samples"] for p in per_rank), strict=True)
-        summary["forward_kernel_ms"] = event_stats([max(values) for values in rounds])
+    for key in ("forward_kernel_ms", "backward_kernel_ms"):
+        if key in per_rank[0]:
+            rounds = zip(*(p[key]["samples"] for p in per_rank), strict=True)
+            summary[key] = event_stats([max(values) for values in rounds])
     return summary

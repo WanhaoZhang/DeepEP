@@ -4,6 +4,9 @@
 
 #include "plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+#include "bench_launch_barrier.hpp"
+#endif
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "shared_bf16.hpp"
 #include "check.hpp"
@@ -155,6 +158,9 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     const uint32_t block_dim = platform_.aic;
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+    deepep::megamoe::bench::AlignLaunch(stream.stream());
+#endif
     if (timer.defined()) {
         mega_moe_bf16_backward_timer_kernel_do(
             block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights), ptr(weight1), ptr(weight2),
@@ -432,6 +438,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
                      bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
                      bool(a.dispatchBf16), bool(a.topkWeightType), flexbal)) launch = &mega_moe_w8a8_backward_tuned_do;
+#endif
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+    deepep::megamoe::bench::AlignLaunch(stream.stream());
 #endif
     launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
     return {dx, dp, dw1, dw2, timer};

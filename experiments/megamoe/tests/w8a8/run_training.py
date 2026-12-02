@@ -73,6 +73,10 @@ def arguments():
     parser.add_argument("--topk-weight-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
+    parser.add_argument(
+        "--kernel-benchmark", choices=("host", "device"),
+        help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
+    )
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
@@ -87,7 +91,9 @@ def arguments():
         if args.framework_rebuild or args.shared_expert == "separate":
             parser.error("Full fusion requires native shared and native redispatch")
         args.shared_expert, args.shared_backward, args.save_dispatched_x = "fused", "fused", False
-    if args.timer and not args.microbatches:
+    if args.kernel_benchmark and args.microbatches:
+        parser.error("--kernel-benchmark uses one independent forward/backward pair")
+    if args.timer and not args.microbatches and not args.kernel_benchmark:
         args.microbatches = 3
     if args.reverse_check and args.skip == "precision":
         parser.error("--reverse-check requires precision validation")
@@ -607,7 +613,42 @@ def main():
                 report["bitwise_equal"] = {key: all(check["bitwise_equal"][key] for check in checks)
                                            for key in checks[0]["bitwise_equal"]}
         del inputs
-        if args.microbatches and (args.skip != "performance" or args.timer):
+        if args.kernel_benchmark:
+            from experiments.megamoe.tests.training_kernel_benchmark import device_entry, finish_previous, profile_calls
+
+            def bench_forward():
+                return forward()[0]
+
+            def bench_backward(y):
+                return torch.autograd.grad(y, leaves, dy)
+
+            if args.skip != "performance":
+                names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
+                report["kernel_ms"] = profile_calls(
+                    bench_forward, bench_backward, names, args, args.output / f"rank_{rank}_profiler.json", report_group
+                )
+                report["kernel_alignment"] = args.kernel_benchmark
+            if args.timer:
+                from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
+
+                def snapshot():
+                    finish_previous(report_group)
+                    y, counts = forward(with_counts=True)
+                    finish_previous(report_group)
+                    return tuple(digest(t) for t in (y, counts, *bench_backward(y)))
+
+                if args.kernel_benchmark == "device":
+                    with device_entry("host"):
+                        host_result = snapshot()
+                with device_entry(args.kernel_benchmark):
+                    plain = snapshot()
+                    if args.kernel_benchmark == "device":
+                        report["entry_exact"] = plain == host_result
+                    with TimerCapture(op) as capture:
+                        timed = snapshot()
+                capture.export(args.output / "timer")
+                report["timer_exact"] = plain == timed
+        elif args.microbatches and (args.skip != "performance" or args.timer):
             grouped_samples(
                 args,
                 report,
@@ -648,7 +689,13 @@ def main():
             report["kernel_alignment"] = "native_launch_after_rank_barrier"
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
-        passed = all(all(r.get("bitwise_equal", {}).values()) and r.get("timer_exact", True) and r.get("reverse_microbatches_passed", True) for r in reports)
+        passed = all(
+            all(r.get("bitwise_equal", {}).values())
+            and r.get("timer_exact", True)
+            and r.get("entry_exact", True)
+            and r.get("reverse_microbatches_passed", True)
+            for r in reports
+        )
         if rank == 0:
             if args.timer and world == 8:
                 from experiments.megamoe.tests.w8a8.merge_rank_traces import export
