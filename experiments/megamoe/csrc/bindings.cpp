@@ -41,7 +41,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
              py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
         .def("publish_mx", &BalancePlan::publish_mx)
-        .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor)
+        .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
+             py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false)
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
         .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;

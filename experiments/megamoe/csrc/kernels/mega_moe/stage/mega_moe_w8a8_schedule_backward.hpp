@@ -755,7 +755,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.
-        if (ownerLane) gradientTiles_.ReduceMatrix(1, VCore() / 2, GetBlockNum(), Addr(a.dw2), timer_);
+        MegaMoeBalance::GradientTiles::OwnerDrain drain;
+        if (ownerLane) {
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true);
+            // Return to dP and the rank handshake as soon as every queue stalls.
+            gradientTiles_.DrainReady(drain, GetBlockNum(), false, timer_);
+        }
         if (OwnsDxCombine()) {
             while (SendNextDxTile(combineExpert, combineSequence, true)) {
             }
@@ -781,7 +786,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 
         RankFence(1);
         if (ownerLane) {
-            gradientTiles_.ReduceMatrix(0, VCore() / 2, GetBlockNum(), Addr(a.dw1), timer_);
+            gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         } else {
             if (shared) {
                 for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 2);

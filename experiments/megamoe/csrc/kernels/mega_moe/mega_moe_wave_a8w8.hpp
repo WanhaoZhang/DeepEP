@@ -1059,8 +1059,23 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
-            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
-            PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+            {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
+                PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+            }
+            // The input handshake retires inbox clears on every rank. Service
+            // outgoing replicas even on a source with no local dispatch wave.
+            if constexpr (TopkWeightsPrefetch) {
+                if (replica_.OwnerPush()) {
+                    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+                    for (uint32_t r = 0; r < worldSize_; ++r)
+                        windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+                    const auto& w = moeWeightTensorListAddrs_;
+                    replica_.Push(windows, rankId_, worldSize_, k_, params_.tilingData->hiddenDim / 2,
+                                  w.weight1, w.weightScales1, w.weight2, w.weightScales2,
+                                  tokenDispatchScratch_.copyTmpBaseAddr);
+                }
+            }
         } else if (sharedMX_) {
             // AIV1 exchanges counts and starts Dispatch; AIV0 produces Down's MXFP8 input.
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
@@ -1325,6 +1340,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
             }
         }
+    }
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
+        if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
+            replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
+                                params_.tilingData->hiddenDim / 2);
     }
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if (sharedExpertNum_ > 0) {

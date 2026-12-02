@@ -49,6 +49,74 @@ struct MxReplica {
         }
     }
 
+    // Negative W1 encodes an inbox descriptor. During forward the replica's
+    // symmetric BF16 partial plane is idle. The MX bytes, E8M0 scales and a
+    // cache line per producer fit in that plane; backward uses separate weights.
+    __aicore__ inline bool OwnerPush() const { return desc && desc[kWeight1Offset] < 0; }
+
+    __aicore__ inline GM_ADDR Inbox(GM_ADDR window, uint32_t matrix, uint32_t replica, uint64_t plane) const
+    {
+        const uint64_t offset = matrix ? desc[kWeight2Offset] : -desc[kWeight1Offset];
+        return window + desc[kBaseOffset] + offset + uint64_t(replica) * 2 * plane;
+    }
+
+    __aicore__ inline __gm__ int32_t* InboxLine(GM_ADDR inbox, uint64_t plane, uint32_t worker) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(inbox + plane + plane / 32) + worker * kReadyLineInts;
+    }
+
+    __aicore__ inline void ResetInbox(GM_ADDR window, uint32_t h, uint32_t f) const
+    {
+        const uint32_t worker = GetBlockIdx() / 2;
+        for (uint32_t m = 0; m < 2; ++m) {
+            const uint64_t plane = uint64_t(h) * f * (m ? 1 : 2);
+            for (uint32_t s = 0; s < desc[kPhysicalExperts] - desc[kHomeExperts]; ++s)
+                WriteGmByPassDCache(InboxLine(Inbox(window, m, s, plane), plane, worker), int32_t(0));
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+
+    __aicore__ inline void Push(GM_ADDR const* windows, uint32_t rank, uint32_t world,
+                                uint32_t h, uint32_t f, GM_ADDR w1, GM_ADDR s1, GM_ADDR w2,
+                                GM_ADDR s2, uint32_t ub) const
+    {
+        const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
+        const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
+        const auto map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
+        uint32_t targets[kMaxWorld * kMaxReplicaSlots], count = 0;
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            for (uint32_t r = 0; r < slots - home; ++r) {
+                const int32_t local = ReadGmByPassDCache(map + peer * slots + home + r) - int32_t(rank * home);
+                if (local >= 0 && uint32_t(local) < home)
+                    targets[count++] = (peer << 16) | (r << 8) | uint32_t(local);
+            }
+        }
+        if (!count) return;
+        PipeBarrier<PIPE_ALL>();
+        for (uint32_t m = 0; m < 2; ++m) {
+            const uint32_t rows = m ? h : f, depth = m ? f : h, halves = m ? 1 : 2;
+            const uint64_t plane = uint64_t(rows) * depth * halves;
+            for (uint32_t row = 0; row < rows; row += 256) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto dst = targets[i];
+                    const uint32_t peer = dst >> 16, r = (dst >> 8) & 255, expert = dst & 255;
+                    MegaMoeTrainTimerPassiveScope transfer(timer, m ? MegaMoeTrainTimer::AIV_OWNER_W2_PUSH
+                                                                    : MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
+                                                            home + r, row, 256, 0, 256, 256, depth, depth, 0, peer);
+                    const auto inbox = Inbox(windows[peer], m, r, plane);
+                    for (uint32_t half = 0; half < halves; ++half) {
+                        const uint64_t off = uint64_t(half * rows + row) * depth;
+                        const uint64_t src = uint64_t(expert) * plane + off;
+                        Move(inbox + off, (m ? w2 : w1) + src, 256 * depth, ub, worker, workers);
+                        Move(inbox + plane + off / 32, (m ? s2 : s1) + src / 32, 8 * depth, ub, worker, workers);
+                    }
+                    DataSyncBarrier<MemDsbT::ALL>();
+                    WriteGmByPassDCache(InboxLine(inbox, plane, worker), int32_t(row / 256 + 1));
+                }
+            }
+        }
+    }
+
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
                                 GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2) const
     {
@@ -67,11 +135,16 @@ struct MxReplica {
                 const uint32_t rows = backward ? (m ? f : h) : (m ? h : f);
                 const uint32_t halves = !m && !backward ? 2 : 1;
                 const uint64_t plane = uint64_t(halves) * rows * depth;
-                const auto src = windows[expert / home] + base + desc[m ? kWeight2Offset : kWeight1Offset]
+                const bool pushed = !backward && OwnerPush();
+                const auto src = pushed ? Inbox(windows[rank], m, slot - home, plane) : windows[expert / home] + base + desc[m ? kWeight2Offset : kWeight1Offset]
                                  + uint64_t(expert % home) * plane * 2;
                 const auto data = (m ? w2 : w1) + slot * plane;
                 const auto scale = (m ? s2 : s1) + slot * plane / 32;
                 for (uint32_t row = 0; row < rows; row += 256) {
+                    if (pushed) {
+                        while (ReadGmByPassDCache(InboxLine(src, plane, worker)) < int32_t(row / 256 + 1)) {}
+                        DataSyncBarrier<MemDsbT::ALL>();
+                    }
                     MegaMoeTrainTimerPassiveScope transfer(timer, m ? MegaMoeTrainTimer::AIV_REPLICA_W2
                                                                     : MegaMoeTrainTimer::AIV_REPLICA_W1,
                                                             slot, row, 256, 0, 256, 256, depth, depth);

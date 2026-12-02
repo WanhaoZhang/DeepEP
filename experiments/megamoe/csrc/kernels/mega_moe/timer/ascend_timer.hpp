@@ -77,6 +77,8 @@ enum DynamicTimingType {
     AIV_BW_OWNER_DW2_SUM,
     AIV_REPLICA_W1,
     AIV_REPLICA_W2,
+    AIV_OWNER_W1_PUSH,
+    AIV_OWNER_W2_PUSH,
     DYNAMIC_TYPE_COUNT
 };
 

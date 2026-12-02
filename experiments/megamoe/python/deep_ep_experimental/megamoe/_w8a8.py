@@ -119,7 +119,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _execution_weights(owner, w1, w2, placement, allocations):
+def _execution_weights(owner, w1, w2, placement, allocations, *, owner_push=False):
     prepared = getattr(placement, "forward_weights", None)
     if prepared is None:
         q1, q2 = _quantize(w1), _quantize(w2)
@@ -134,10 +134,11 @@ def _execution_weights(owner, w1, w2, placement, allocations):
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     balance = owner._balance
-    balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping)
+    if not owner_push:
+        balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping)
     home = w1.shape[0]
     ready = placement.mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
-    descriptor = balance.make_forward_descriptor(placement.mapping, ready)
+    descriptor = balance.make_forward_descriptor(placement.mapping, ready, owner_push)
 
     def physical(tensor):
         result = tensor.new_empty((2 * home, *tensor.shape[1:]))
@@ -155,7 +156,7 @@ def _execution_weights(owner, w1, w2, placement, allocations):
 
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None):
     allocations = _extension()._StreamAllocations()
-    q1, q2, replica = _execution_weights(owner, w1, w2, placement, allocations)
+    q1, q2, replica = _execution_weights(owner, w1, w2, placement, allocations, owner_push=True)
     state = owner._plan.training_forward(
         x,
         ids,
