@@ -402,6 +402,10 @@ python -m pytest experiments/megamoe/tests -q
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
+BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
+
+正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。需要对齐设备启动时，用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建测试 wheel，再在验证脚本中指定 `--kernel-benchmark device`。只有此采样模式会在计算流上紧邻 kernel 发射前插入设备 barrier。各 rank 的 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
+
 W8A8 训练示例（8 卡）：
 
 验证脚本默认以每个专家的 32×32 权重块为单位量化 W1/W2，共享 MXFP8 专家使用相同规则。前反向复用同一组 FP8 值，按 GEMM 方向排列 E8M0 scale。指定 `--weight-quant 1d` 可复现原有沿 K 每 32 个值量化的测试。2D 权重在计时前准备，单独报告准备耗时。

@@ -3,6 +3,9 @@
 
 #include <torch/extension.h>
 #include "plan.hpp"
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+#include "bench_launch_barrier.hpp"
+#endif
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -12,6 +15,11 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+    module.def("_set_bench_launch_barrier", [](bool enabled) {
+        return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
+    });
+#endif
     module.attr("api_protocol") = 11;
     module.attr("quantized_enabled") = true;
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;

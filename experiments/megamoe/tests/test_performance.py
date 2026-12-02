@@ -41,3 +41,27 @@ def test_tail_half_selection_even_odd_and_single_round(iterations, first, select
     assert report["rank_max_mean_us"] == 2 * mean
     assert report["rank_min_rounds_us"][0] == first + 1
     assert report["rank_min_rounds_us"][-1] == iterations
+
+
+def test_training_entry_intervals_exclude_barriers_and_warmup():
+    from experiments.megamoe.tests.training_kernel_benchmark import extract_intervals
+
+    def task(name, start, duration):
+        return {"ph": "X", "name": name, "ts": start, "dur": duration, "args": {"Task Type": "KERNEL_AICORE"}}
+
+    events = []
+    for start in (0, 100):
+        events.extend([
+            task("barrier_on_stream_kernel", start, 10),
+            task("fw", start + 11, 5),
+            task("barrier_on_stream_kernel", start + 20, 11),
+            task("bw", start + 32, 9),
+        ])
+    names = {"forward": "fw", "backward": "bw"}
+    samples = extract_intervals(events, names, 1, 1, "device")
+    assert samples == {
+        "forward": [[111, 5]], "backward": [[132, 9]],
+        "forward_barrier_gap_us": [1], "backward_barrier_gap_us": [1],
+    }
+    with pytest.raises(ValueError, match="one device barrier per launch"):
+        extract_intervals(events[1:], names, 1, 1, "device")
