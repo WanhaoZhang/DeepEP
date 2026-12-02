@@ -240,8 +240,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
     const uint64_t qa = (backward ? a.dzq : a.bq) + uint64_t(start) * k;
     const uint64_t sa = (backward ? a.sz : a.sb) + uint64_t(start) * (k / 32);
-    const uint64_t qb = (backward ? a.w1b : a.w2) + uint64_t(e) * a.hidden * k;
-    const uint64_t sb = (backward ? a.s1b : a.s2) + uint64_t(e) * a.hidden * (k / 32);
+    const uint64_t qb = (backward ? DgradPlane(e, 0, a.w1b) : a.w2) + uint64_t(e) * a.hidden * k;
+    const uint64_t sb = (backward ? DgradPlane(e, 1, a.s1b) : a.s2) + uint64_t(e) * a.hidden * (k / 32);
     Scheduler scheduler(Catlass::GemmCoord{m, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
     uint32_t sequence = 0;
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
@@ -389,8 +389,8 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
         if (!m) continue;
-        const auto params = MakeParams(Addr(DqData(e)), Addr(a.w2b + uint64_t(e) * a.ffn * a.hidden), Addr(DqScale(e)),
-                                       Addr(a.s2b + uint64_t(e) * a.ffn * (a.hidden / 32)),
+        const auto params = MakeParams(Addr(DqData(e)), Addr(DgradPlane(e, 2, a.w2b) + uint64_t(e) * a.ffn * a.hidden), Addr(DqScale(e)),
+                                       Addr(DgradPlane(e, 3, a.s2b) + uint64_t(e) * a.ffn * (a.hidden / 32)),
                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden);
         uint32_t sequence = 0;
         if (a.saveMode == kSaveMxFp8) {

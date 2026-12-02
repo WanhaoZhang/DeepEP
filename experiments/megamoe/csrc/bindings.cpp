@@ -123,7 +123,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
-             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt);
+             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
+               py::arg("home_weights") = std::vector<torch::Tensor>{});
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

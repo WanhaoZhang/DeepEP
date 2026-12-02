@@ -81,6 +81,11 @@ private:
     MegaMoeBalance::GradientTiles gradientTiles_;
     MegaMoeBalance::MxReplica replica_;
 
+    __aicore__ inline uint64_t DgradPlane(uint32_t expert, uint32_t plane, uint64_t execution) const
+    {
+        return a.homeWeights[plane] && expert < a.experts / 2 ? a.homeWeights[plane] : execution;
+    }
+
     __aicore__ inline GM_ADDR GradientOutput(uint32_t expert, uint32_t matrix) const
     {
         if (a.balanceMap && expert >= a.experts / 2) return gradientTiles_.Partial(a.rank, expert, matrix);

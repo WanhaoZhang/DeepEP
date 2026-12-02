@@ -183,7 +183,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False):
+def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False):
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
@@ -197,7 +197,8 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
     def physical(tensor):
         result = tensor.new_empty((2 * home, *tensor.shape[1:]))
         # Preserve packed MX values and scales on the native byte-copy path.
-        result[:home].view(torch.uint8).copy_(tensor.view(torch.uint8))
+        if not direct_home:
+            result[:home].view(torch.uint8).copy_(tensor.view(torch.uint8))
         return result
 
     first = tuple(physical(value) for value in q1)
@@ -477,7 +478,10 @@ class W8A8Function(torch.autograd.Function):
                 w1.record_stream(caller)
                 w2.record_stream(caller)
                 weights = (*_block_quant(w1.transpose(-1, -2))[:2], *_block_quant(w2.transpose(-1, -2))[:2])
-            q1, q2, replica = _execution_weights(owner, weights[:2], weights[2:], placement, ctx.allocations)
+            home_weights = weights if placement and placement.uses_physical else ()
+            q1, q2, replica = _execution_weights(
+                owner, weights[:2], weights[2:], placement, ctx.allocations, direct_home=bool(home_weights)
+            )
             weights = (*q1, *q2)
             shared = ()
             recompute_shared = sw1 is not None and shared_z is None
@@ -504,7 +508,7 @@ class W8A8Function(torch.autograd.Function):
             balance_args = ()
             if placement and placement.uses_physical:
                 owner._gradient_epoch += 1
-                balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0])
+                balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0], home_weights)
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,

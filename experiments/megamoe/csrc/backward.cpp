@@ -235,7 +235,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
-    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica)
+    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
+    const std::vector<torch::Tensor>& home_weights)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -334,6 +335,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         a.balanceMap = inputAddress(*balance_map);
         a.balanceOffset = balance_offset;
         a.balanceEpoch = balance_epoch;
+    }
+    if (!home_weights.empty()) {
+        TORCH_CHECK(balance_map && home_weights.size() == 4, "Home planes require four FlexBal dgrad tensors");
+        check(home_weights[0], {home, h, 2 * f}, fp8, "home W1 dgrad");
+        check(home_weights[1], {home, h, f / 32, 2}, e8m0, "home W1 dgrad scales");
+        check(home_weights[2], {home, f, h}, fp8, "home W2 dgrad");
+        check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
+        for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
     }
     auto dw1 = torch::empty({home, 2 * f, h}, dy.options());
     auto dw2 = torch::empty({home, h, f}, dy.options());
