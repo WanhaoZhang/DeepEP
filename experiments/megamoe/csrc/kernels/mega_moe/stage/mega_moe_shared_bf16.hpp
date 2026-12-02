@@ -43,7 +43,7 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
     return result;
 }
 
-template <class LA, class LB, bool CacheReads = false>
+template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k)
 {
@@ -51,9 +51,9 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
     MM mm(resource);
     auto a =
-        tla::MakeTensor(Plane<CacheReads>(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
+        tla::MakeTensor(Plane<CacheLeft>(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b =
-        tla::MakeTensor(Plane<CacheReads>(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
+        tla::MakeTensor(Plane<CacheRight>(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
@@ -298,7 +298,7 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
         MXMatmul(gemm, s.mxDy, s.mxW2T, s.dh, s.m, s.f, s.h);
         return;
     }
-    Matmul<Row, Row, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+    Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
@@ -327,12 +327,12 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
         {
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
-            Matmul<Col, Row, true>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
+            Matmul<Col, Row, false, true>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
         }
         {
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DX_GATE);
-            Matmul<Row, Row, true>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+            Matmul<Row, Row, false, true>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
         }
     }
 }
