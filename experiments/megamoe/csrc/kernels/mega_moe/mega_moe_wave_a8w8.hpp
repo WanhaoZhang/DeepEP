@@ -1131,8 +1131,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 #endif
+    bool stagedW2 = false;
+    uint32_t nextW2Row = 0;
     if constexpr (g_coreType == AIV) {
-        if (replica_.desc && GetSubBlockIdx() == 0U) PullForwardReplica(1);
+        if (replica_.desc && GetSubBlockIdx() == 0U) {
+            stagedW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+                       sharedMX_ && !params_.tilingData->udmaStages && !replica_.OwnerPush() &&
+                       params_.workspaceInfo.savedRoutesPtr != nullptr;
+            if (!stagedW2) PullForwardReplica(1);
+        }
     }
     MegaMoeSharedBF16::ActivationCursor activation{sharedMX_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
     GMMAddrInfo gmm1AddrInfo{};
@@ -1224,6 +1231,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
         ExpertTokenPosition waveEndPosition =
             ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
+        if constexpr (g_coreType == AIV && TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
+            if (stagedW2 && nextW2Row < k_) {
+                // Each GMM1 epilogue has returned its UB scratch. Feed home
+                // activation first, then fetch a few W2 stripes between waves.
+                // Complete the prefix before any wave containing a replica
+                // can enter GMM2. GMM1 only consumes W1, even on replica slots.
+                const bool reachesReplica = waveEndPosition.expertIdx >=
+                    static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+                constexpr uint32_t rowsPerWave = 4 * 256;
+                const uint32_t limit = reachesReplica || k_ - nextW2Row < rowsPerWave ? k_ : nextW2Row + rowsPerWave;
+                PullForwardReplica(1, nextW2Row, limit);
+                nextW2Row = limit;
+            }
+        }
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
                 waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition, wave);
