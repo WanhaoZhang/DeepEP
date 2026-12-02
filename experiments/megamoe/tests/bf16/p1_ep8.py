@@ -93,6 +93,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("gate", "quick", "performance", "trace"), required=True)
     parser.add_argument("--arms", choices=("A", "B", "C", "C-fused", "fixed-fused", "tile-fused"), nargs="+", required=True)
+    parser.add_argument("--planner", choices=("moonep_rank_proportional", "moonep_rank_prefix_proportional"),
+                        default="moonep_rank_proportional")
     parser.add_argument("--routes", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -135,10 +137,11 @@ def main(argv=None):
                       intermediate_hidden=layer.ffn, need_grad=True, gmm1_save_type="bf16",
                       save_dispatched_x=False, max_recv_tokens=layer.capacity, ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]))
         buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=replicas,
-                                  planner="moonep_rank_proportional" if online else "tile", gradient_return="tile",
+                                  planner=args.planner if online else "tile", gradient_return="tile",
                                   fuse_shared_and_redispatch=fused) if on
                else SymmBuffer(dist.group.WORLD, **common, mma_type="bf16xbf16"))
-        report = dict(arm=arm, rank=rank, world=world, arm_order=args.arms, phase=args.phase, input_sha256={**hashes, **{
+        report = dict(arm=arm, rank=rank, world=world, arm_order=args.arms, phase=args.phase,
+                      planner=args.planner if online else "tile" if on else "fixed_owner", input_sha256={**hashes, **{
             f"ids{i}": fingerprint(torch.from_numpy(a)) for i, a in enumerate(logical)}}, checks={}, routes={})
         diagnostic = False
         if rank == 0:

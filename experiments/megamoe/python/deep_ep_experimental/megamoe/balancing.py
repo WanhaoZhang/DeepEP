@@ -18,6 +18,7 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
+from ._rank_plan import RANK_PLANNERS
 from .balancing_plan import FixedOwnerPlan, proportional_rank_plan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
 from .validation import collective_check
 
@@ -130,13 +131,13 @@ class BalancedBF16Buffer:
                 raise ValueError("logical experts must divide EP")
             integer("replica_slots", replica_slots, 0, 32)
             integer("num_topk", num_topk, 1, min(32, num_experts))
-            if planner not in ("tile", "moonep_plus", "moonep_rank", "moonep_rank_proportional"):
-                raise ValueError("planner must be tile, moonep_plus, moonep_rank or moonep_rank_proportional")
+            if planner not in ("tile", "moonep_plus", *RANK_PLANNERS):
+                raise ValueError(f"unknown planner {planner!r}; supported: tile, moonep_plus, {', '.join(RANK_PLANNERS)}")
             if num_experts + world * replica_slots > 2048:
                 raise ValueError("at most 2048 global physical expert slots")
             if planner == "moonep_rank_proportional" and (world not in (8, 32, 64) or replica_slots != num_experts // world):
                 raise ValueError("proportional planner requires EP8/32/64 and one replica slot per home slot")
-            if planner in ("moonep_plus", "moonep_rank") and (world != 8 or replica_slots != num_experts // world):
+            if planner in ("moonep_plus", "moonep_rank", "moonep_rank_prefix_proportional") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if gradient_return not in ("tile", "staged"):
                 raise ValueError("gradient_return must be tile or staged")
@@ -179,7 +180,7 @@ class BalancedBF16Buffer:
         home = num_experts // world
         physical = home + replica_slots
         extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
-        if planner in ("moonep_rank", "moonep_rank_proportional"):
+        if planner in RANK_PLANNERS:
             extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -211,7 +212,7 @@ class BalancedBF16Buffer:
                 address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
                 hidden, intermediate_hidden, home, replica_slots,
             )
-            if planner in ("moonep_rank", "moonep_rank_proportional"):
+            if planner in RANK_PLANNERS:
                 self._balance.enable_rank_planner()
                 if fuse_shared_and_redispatch and self.forward_schedule == 1:
                     import torch
@@ -259,16 +260,25 @@ class BalancedBF16Buffer:
         import numpy as np
         import torch
 
+        prefix_snapshot = supplied is None and self.planner == "moonep_rank_prefix_proportional"
         error, counts = None, None
         try:
             self._validate_inputs(bs)
-            counts = torch.bincount(self.topk_idx[:bs].reshape(-1).to(torch.int64), minlength=self.num_experts)
-            counts = counts.cpu().tolist()
+            if prefix_snapshot:
+                ids = self.topk_idx[:bs]
+                if ids.numel() > self.max_recv_tokens:
+                    raise ValueError("average execution count exceeds the receive capacity")
+                outputs = self._balance.rank_outputs(ids)
+            else:
+                counts = torch.bincount(self.topk_idx[:bs].reshape(-1).to(torch.int64), minlength=self.num_experts)
+                counts = counts.cpu().tolist()
             if supplied is not None and not isinstance(supplied, FixedOwnerPlan):
                 raise TypeError("plan must be a FixedOwnerPlan")
         except Exception as failure:
             error = str(failure)
         collective_check(self.group, "balanced routes", error, bs)
+        if prefix_snapshot:
+            return self._rank_plan(bs, outputs).snapshot
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
@@ -308,8 +318,10 @@ class BalancedBF16Buffer:
     def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False):
         from ._rank_plan import DeviceRankPlan
         physical, mapping, work = outputs
-        proportional = self.planner == "moonep_rank_proportional"
-        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens, proportional, signature, probabilities)
+        prefix = self.planner == "moonep_rank_prefix_proportional"
+        proportional = prefix or self.planner == "moonep_rank_proportional"
+        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
+                                proportional, signature, probabilities, rank_prefix=prefix)
         return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
 
     def make_plan(self, bs=None):
@@ -416,11 +428,11 @@ def balanced_bf16_mega_moe(
             bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)),
             owner._sequence, owner.gradient_return, fused, shared_width,
         )
-        rank_mode = owner.planner in ("moonep_rank", "moonep_rank_proportional")
+        rank_mode = owner.planner in RANK_PLANNERS
         online_rank = rank_mode and plan is None
         caller = b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        call_key = (signature, online_rank)
+        call_key = (signature, online_rank, owner.planner)
         direct_home = online_rank and owner.forward_schedule == 1
         defer_status = direct_home and fused
         if online_rank and error is None:

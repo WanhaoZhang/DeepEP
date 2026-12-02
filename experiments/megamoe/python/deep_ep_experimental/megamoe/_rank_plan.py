@@ -6,6 +6,9 @@ import pickle
 from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
 
 
+RANK_PLANNERS = ("moonep_rank", "moonep_rank_proportional", "moonep_rank_prefix_proportional")
+
+
 def call_signature(stage, signature):
     digest = hashlib.sha256(pickle.dumps((stage, signature), protocol=4)).digest()
     return int.from_bytes(digest[:8], "little")

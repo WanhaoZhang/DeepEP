@@ -16,6 +16,9 @@
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "common/moonep_rank_barrier.hpp"
+#define MOONEP_PREFIX_INLINE __aicore__ inline
+#include "common/moonep_rank_prefix.hpp"
+#undef MOONEP_PREFIX_INLINE
 using namespace AscendC;
 namespace {
 
@@ -795,7 +798,7 @@ template<int R>
 [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32) {
+    bool use_rank_prefix, bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1176,7 +1179,11 @@ template<int R>
     AscendC::SyncAll<true>();
     RANK_STAMP(OWNER_JOIN);
 
-    if (core_idx == 0) {
+    const bool rank_prefix = R == MoonEPRankPrefix::MaxRanks && use_rank_prefix;
+    MoonEPRankPrefix::Order prefix_order;
+    int32_t supply[MoonEPRankPrefix::MaxRanks + 1], demand[MoonEPRankPrefix::MaxRanks + 1];
+    bool bypass = false;
+    if (rank_prefix ? core_idx < R : core_idx == 0) {
         // The previous work_ub users have completed and synchronized here, so
         // the balance planner can reuse UB from offset 0 with a semantic name.
         AscendC::LocalTensor<int32_t> balance_ub =
@@ -1194,39 +1201,56 @@ template<int R>
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         }
 
-        for (int32_t iter = 0; iter < R * R; ++iter) {
-            int32_t surplus_rank = 0;
-            int32_t deficit_rank = 0;
-            int32_t max_balance = balance_ub.GetValue(0);
-            int32_t min_balance = balance_ub.GetValue(0);
+        if (rank_prefix) {
+            // All participating owners see the same admitted histogram and make
+            // the same Home bypass decision without reading a peer block's Z.
+            int32_t maximum = balance_ub.GetValue(0);
             for (int32_t r = 1; r < R; ++r) {
-                int32_t v = balance_ub.GetValue(r);
-                if (v > max_balance) {
-                    max_balance = v;
-                    surplus_rank = r;
-                }
-                if (v < min_balance) {
-                    min_balance = v;
-                    deficit_rank = r;
-                }
+                const int32_t value = balance_ub.GetValue(r);
+                if (value > maximum) maximum = value;
             }
-            // MoonEP+ home bypass is valid only when the hottest owner fits.
-            const int64_t peak = int64_t(N) + max_balance;
-            if (iter == 0 && peak <= capacity && peak * 100 <= int64_t(N) * 115) break;
-            if (max_balance <= 0 || min_balance >= 0) {
-                break;
+            const int64_t peak = int64_t(N) + maximum;
+            bypass = peak <= capacity && peak * 100 <= int64_t(N) * 115;
+            if (!bypass) {
+                MoonEPRankPrefix::Prefixes(balance_ub, R, supply, demand, prefix_order);
             }
-            int32_t move_tokens = -min_balance;
-            AscendC::WriteGmByPassDCache<int32_t>(
-                z_gm.GetPhyAddr(surplus_rank * R + deficit_rank),
-                move_tokens);
-            balance_ub.SetValue(surplus_rank, max_balance - move_tokens);
-            balance_ub.SetValue(deficit_rank, 0);
+        } else {
+            for (int32_t iter = 0; iter < R * R; ++iter) {
+                int32_t surplus_rank = 0;
+                int32_t deficit_rank = 0;
+                int32_t max_balance = balance_ub.GetValue(0);
+                int32_t min_balance = balance_ub.GetValue(0);
+                for (int32_t r = 1; r < R; ++r) {
+                    int32_t v = balance_ub.GetValue(r);
+                    if (v > max_balance) {
+                        max_balance = v;
+                        surplus_rank = r;
+                    }
+                    if (v < min_balance) {
+                        min_balance = v;
+                        deficit_rank = r;
+                    }
+                }
+                // MoonEP+ home bypass is valid only when the hottest owner fits.
+                const int64_t peak = int64_t(N) + max_balance;
+                if (iter == 0 && peak <= capacity && peak * 100 <= int64_t(N) * 115) break;
+                if (max_balance <= 0 || min_balance >= 0) {
+                    break;
+                }
+                int32_t move_tokens = -min_balance;
+                AscendC::WriteGmByPassDCache<int32_t>(
+                    z_gm.GetPhyAddr(surplus_rank * R + deficit_rank),
+                    move_tokens);
+                balance_ub.SetValue(surplus_rank, max_balance - move_tokens);
+                balance_ub.SetValue(deficit_rank, 0);
+            }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         }
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
     RANK_STAMP(DEST_QUOTA);
-    AscendC::SyncAll<true>();
+    if (!rank_prefix) {
+        AscendC::SyncAll<true>();
+    }
     RANK_STAMP(QUOTA_JOIN);
 
     {
@@ -1265,60 +1289,71 @@ template<int R>
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             }
 
-            {
-                AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::DataCopyExtParams copy_params(
-                    1,
-                    static_cast<uint32_t>(R * kInt32Bytes),
-                    0,
-                    0,
-                    0);
-                AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
-                AscendC::DataCopyPad(quota_ub, z_gm[owner * R], copy_params, pad_params);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-            }
-
-            // Each owner owns a disjoint expert range, so different cores write
-            // disjoint alloc_gm columns.  Inside one owner, follow MoonEP's
-            // greedy policy: largest remaining destination quota first, then
-            // largest remaining local expert segment.
-            for (int32_t iter = 0; iter < R + epn; ++iter) {
-                int32_t target_rank = 0;
-                int32_t max_quota = quota_ub.GetValue(0);
-                for (int32_t r = 1; r < R; ++r) {
-                    const int32_t quota = quota_ub.GetValue(r);
-                    if (quota > max_quota) {
-                        max_quota = quota;
-                        target_rank = r;
+            if (rank_prefix) {
+                if (!bypass) {
+                    MoonEPRankPrefix::Quotas(supply, demand, R, owner, quota_ub, prefix_order);
+                    // Keep the diagnostic transfer matrix in its existing layout.
+                    for (int32_t d = 0; d < R; ++d) {
+                        AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(owner * R + d), quota_ub.GetValue(d));
                     }
+                    MoonEPRankPrefix::Select(s_alloc_ub, quota_ub, R, epn, owner, s_alloc_row_elems);
                 }
-                if (max_quota <= 0) {
-                    break;
+            } else {
+                {
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::DataCopyExtParams copy_params(
+                        1,
+                        static_cast<uint32_t>(R * kInt32Bytes),
+                        0,
+                        0,
+                        0);
+                    AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+                    AscendC::DataCopyPad(quota_ub, z_gm[owner * R], copy_params, pad_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                 }
 
-                int32_t selected_local_expert = 0;
-                int32_t max_remaining = s_alloc_ub.GetValue(owner_row_offset);
-                for (int32_t local_expert = 1; local_expert < epn; ++local_expert) {
-                    const int32_t remaining = s_alloc_ub.GetValue(owner_row_offset + local_expert);
-                    if (remaining > max_remaining) {
-                        max_remaining = remaining;
-                        selected_local_expert = local_expert;
+                // Each owner owns a disjoint expert range, so different cores write
+                // disjoint alloc_gm columns.  Inside one owner, follow MoonEP's
+                // greedy policy: largest remaining destination quota first, then
+                // largest remaining local expert segment.
+                for (int32_t iter = 0; iter < R + epn; ++iter) {
+                    int32_t target_rank = 0;
+                    int32_t max_quota = quota_ub.GetValue(0);
+                    for (int32_t r = 1; r < R; ++r) {
+                        const int32_t quota = quota_ub.GetValue(r);
+                        if (quota > max_quota) {
+                            max_quota = quota;
+                            target_rank = r;
+                        }
                     }
-                }
-                if (max_remaining <= 0) {
-                    break;
-                }
+                    if (max_quota <= 0) {
+                        break;
+                    }
 
-                const int32_t take = IntMin(max_remaining, max_quota);
-                const int32_t owner_offset = owner_row_offset + selected_local_expert;
-                const int32_t target_offset =
-                    target_rank * s_alloc_row_elems + selected_local_expert;
-                s_alloc_ub.SetValue(
-                    target_offset,
-                    s_alloc_ub.GetValue(target_offset) + take);
-                s_alloc_ub.SetValue(owner_offset, max_remaining - take);
-                quota_ub.SetValue(target_rank, max_quota - take);
+                    int32_t selected_local_expert = 0;
+                    int32_t max_remaining = s_alloc_ub.GetValue(owner_row_offset);
+                    for (int32_t local_expert = 1; local_expert < epn; ++local_expert) {
+                        const int32_t remaining = s_alloc_ub.GetValue(owner_row_offset + local_expert);
+                        if (remaining > max_remaining) {
+                            max_remaining = remaining;
+                            selected_local_expert = local_expert;
+                        }
+                    }
+                    if (max_remaining <= 0) {
+                        break;
+                    }
+
+                    const int32_t take = IntMin(max_remaining, max_quota);
+                    const int32_t owner_offset = owner_row_offset + selected_local_expert;
+                    const int32_t target_offset =
+                        target_rank * s_alloc_row_elems + selected_local_expert;
+                    s_alloc_ub.SetValue(
+                        target_offset,
+                        s_alloc_ub.GetValue(target_offset) + take);
+                    s_alloc_ub.SetValue(owner_offset, max_remaining - take);
+                    quota_ub.SetValue(target_rank, max_quota - take);
+                }
             }
 
             // One owner contributes one compact expert segment to every
@@ -2046,12 +2081,12 @@ template<int R>
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32) {
+    bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32) {
     if (world == 8) {
-        mega_moe_moonep_rank<8><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<8><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, rank_prefix, admit, signature, probabilities, topk, fp32);
     } else if (world == 32) {
-        mega_moe_moonep_rank<32><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<32><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32);
     } else {
-        mega_moe_moonep_rank<64><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<64><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32);
     }
 }
