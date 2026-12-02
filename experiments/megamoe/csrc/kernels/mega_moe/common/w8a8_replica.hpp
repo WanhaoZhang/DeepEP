@@ -28,14 +28,15 @@ struct MxReplica {
         DataSyncBarrier<MemDsbT::ALL>();
     }
     __aicore__ inline void Move(GM_ADDR dst, GM_ADDR src, uint32_t bytes, uint32_t ub,
-                                uint32_t worker, uint32_t workers) const
+                                uint32_t worker, uint32_t workers, bool localSource = false) const
     {
         constexpr uint32_t chunk = 1024;
         LocalTensor<uint8_t> tmp(TPosition::VECCALC, ub, chunk);
         GlobalTensor<uint8_t> input, output;
         input.SetGlobalBuffer(src);
         output.SetGlobalBuffer(dst);
-        input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        input.SetL2CacheHint(localSource ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
         output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         for (uint32_t i = worker * chunk; i < bytes; i += workers * chunk) {
             const uint32_t count = bytes - i < chunk ? bytes - i : chunk;
@@ -107,9 +108,13 @@ struct MxReplica {
                     for (uint32_t half = 0; half < halves; ++half) {
                         const uint64_t off = uint64_t(half * rows + row) * depth;
                         const uint64_t src = uint64_t(expert) * plane + off;
-                        Move(inbox + off, (m ? w2 : w1) + src, 256 * depth, ub, worker, workers);
-                        Move(inbox + plane + off / 32, (m ? s2 : s1) + src / 32, 8 * depth, ub, worker, workers);
+                        // These planes were copied from the quantizer into local tensors
+                        // on this stream. Observe any local producer cache lines.
+                        Move(inbox + off, (m ? w2 : w1) + src, 256 * depth, ub, worker, workers, true);
+                        Move(inbox + plane + off / 32, (m ? s2 : s1) + src / 32, 8 * depth, ub, worker, workers, true);
                     }
+                    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     DataSyncBarrier<MemDsbT::ALL>();
                     WriteGmByPassDCache(InboxLine(inbox, plane, worker), int32_t(row / 256 + 1));
                 }
