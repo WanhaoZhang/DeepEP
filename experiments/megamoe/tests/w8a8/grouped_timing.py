@@ -138,8 +138,9 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 start = stamp()
             selected = check and i == args.microbatches - 1
             if selected and capture is not None:
-                with capture:
+                with capture, torch.profiler.record_function("P1/full_forward"):
                     y, counts = forward(with_counts=True, microbatch=i)
+                    torch.npu.synchronize()
             else:
                 y, counts = forward(with_counts=selected, microbatch=i)
             if selected:
@@ -157,7 +158,12 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             if measure:
                 wall_start = perf_counter_ns()
                 start = stamp()
-            grads = backward(outputs.pop())
+            if capture is not None and i == 0:
+                with torch.profiler.record_function("P1/full_backward"):
+                    grads = backward(outputs.pop())
+                    torch.npu.synchronize()
+            else:
+                grads = backward(outputs.pop())
             if check and i == 0:
                 selected_grads = grads
             del grads
@@ -242,9 +248,15 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         if args.timer:
             from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
-            with aligned_native_launches(op, report_group):
-                plain = group(check=True)
-                capture = TimerCapture(op)
+            from torch_npu import profiler
+
+            plain = group(check=True)
+            capture = TimerCapture(op)
+            # Preserve the real planner-to-forward handoff in this pass. The
+            # separate kernel benchmark still aligns native launches across ranks.
+            with profiler.profile(activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU]) as prof:
                 timed = group(capture=capture, check=True)
-            capture.export(args.output / "timer")
+            directory = args.output / "timer"
+            capture.export(directory, parse=False)
+            prof.export_chrome_trace(str(directory / f"rank_{report['rank']}_linked.json"))
             report["timer_exact"] = plain == timed

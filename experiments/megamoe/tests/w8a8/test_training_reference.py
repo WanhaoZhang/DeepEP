@@ -145,7 +145,8 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
     )
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared):
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, placement, prepared):
+        assert placement is None
         assert save_z == (route_mode == "mxfp8") and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -238,7 +239,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
 
         prepared = tuple(snapshot(w) for w in (w1, w2))
         monkeypatch.setattr(op, "_block_quant", lambda _: pytest.fail("prepared routed weights were requantized"))
-    y, _ = op.W8A8Function.apply(owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, prepared)
+    y, _ = op.W8A8Function.apply(owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, None, 0, prepared)
     if use_prepared:
         assert not any(t is w1 or t is w2 for t in y.grad_fn.saved_tensors)
         with torch.no_grad():

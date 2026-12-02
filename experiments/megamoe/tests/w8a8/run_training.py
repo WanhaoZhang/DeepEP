@@ -559,7 +559,7 @@ def main():
         if rank == 0:
             if args.timer and world == 8:
                 from experiments.megamoe.tests.w8a8.merge_rank_traces import export
-                export(args.output / "timer")
+                export(args.output / "timer", expect_planner=args.flexbal)
             summary = {}
             for kind in ("event_ms", "wall_ms", "kernel_ms", "weight_quant_ms"):
                 if kind in report:
