@@ -108,9 +108,10 @@ struct GradientTiles {
         while (ReadGmByPassDCache(flag) != epoch) {}
     }
 
-    // H/F are multiples of 256 for balanced BF16. A 16 x 256 strip
-    // therefore has neither column padding nor a strided UB tail.
-    static constexpr uint32_t stripRows = 16;
+    // Each 32x256 strip uses 80 KiB for one BF16 input and two FP32
+    // accumulation planes. Preserve contributor order and retire four strips
+    // per owner tile before returning the worker to its ready queue.
+    static constexpr uint32_t stripRows = 32;
     // This phase binds raw UB after P1 has drained. No TPipe owns the event pool.
     template <HardEvent event>
     __aicore__ static inline void Fence()
