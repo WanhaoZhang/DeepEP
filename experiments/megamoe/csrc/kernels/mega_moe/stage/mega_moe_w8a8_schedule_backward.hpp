@@ -654,6 +654,16 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 WaitFlag<HardEvent::FIX_S>(7);
             }
         }
+        // Publishing dW2 alone leaves the owner waiting for dW1 behind every
+        // local dX. Service ready replica or shared-home dW1 jobs using the
+        // same cursor as the opportunistic borrower and final weight phase.
+        if (a.balanceMap && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+            !a.udmaStages && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
+            while (priorityDw1_) {
+                if (!CanRunReadyDw1Tile() || !priorityDw1_) break;
+                RunReadyDw1Tile();
+            }
+        }
         ComputeOutputExpert(true, e);
     }
 }
