@@ -434,7 +434,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto launch = &mega_moe_w8a8_backward_do;
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
     const bool flexbal = a.balanceMap != 0;
-    if (a.maxTokens == 4096 && a.capacity == (flexbal ? 71168 : 32768) && a.shared.f == 2560 && !a.shared.recompute &&
+    // Backward has the saved maps sliced to live rows. On the P1 balanced
+    // placement this is 32768, even with a larger forward receive window.
+    if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
         UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
                      bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
                      bool(a.dispatchBf16), bool(a.topkWeightType), flexbal)) launch = &mega_moe_w8a8_backward_tuned_do;
