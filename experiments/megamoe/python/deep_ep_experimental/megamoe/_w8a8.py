@@ -196,7 +196,8 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
 
     def physical(tensor):
         result = tensor.new_empty((2 * home, *tensor.shape[1:]))
-        result[:home].copy_(tensor)
+        # Preserve packed MX values and scales on the native byte-copy path.
+        result[:home].view(torch.uint8).copy_(tensor.view(torch.uint8))
         return result
 
     first = tuple(physical(value) for value in q1)
