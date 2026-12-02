@@ -148,6 +148,8 @@ void BalancePlan::enable_rank_planner()
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
     admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
+    publication_cache_ = torch::empty({2}, context_.options().dtype(torch::kInt64));
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(publication_cache_.data_ptr(), 16, 0, 16));
     rank_enabled_ = true;
 }
 
@@ -214,7 +216,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
-                             torch::Tensor mapping, c10::optional<torch::Tensor> admission)
+                             torch::Tensor mapping, c10::optional<torch::Tensor> admission, uint64_t publication_epoch)
 {
     CheckAlive();
     CheckMap(mapping);
@@ -231,6 +233,11 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
                 w2.numel() == int64_t(config_.home * layout_.weight2Elements) &&
                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
     auto cfg = config_;
+    if (publication_cache_.defined()) {
+        cfg.publicationCache = reinterpret_cast<uint64_t>(publication_cache_.data_ptr());
+        cfg.publicationEpoch = publication_epoch;
+        Record(publication_cache_);
+    }
     if (admission) {
         CheckTensor(*admission, 1, "rank admission");
         TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
@@ -277,6 +284,7 @@ void BalancePlan::close()
 {
     address_ = 0;
     context_ = torch::Tensor();
+    publication_cache_ = torch::Tensor();
 }
 
 }  // namespace deepep::megamoe::bf16

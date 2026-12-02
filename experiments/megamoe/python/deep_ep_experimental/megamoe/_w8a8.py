@@ -5,6 +5,7 @@
 
 import math
 from typing import NamedTuple
+from weakref import ref
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -183,13 +184,27 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False):
+def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False):
+    planes = q1[0], q2[0], q1[1], q2[1]
+    epoch = 0
+    if cacheable and all(not plane.is_inference() for plane in planes):
+        previous, references, versions = getattr(owner, "_mx_publication", (0, (), ()))
+        current = tuple(plane._version for plane in planes)
+        if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
+            previous += 1
+            owner._mx_publication = previous, tuple(ref(plane) for plane in planes), current
+        epoch = previous
+    owner._balance.publish_mx(*planes, mapping, admission, epoch)
+
+
+def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
+                       cacheable=False):
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     balance = owner._balance
     if not owner_push:
-        balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping)
+        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
     home = q1[0].shape[0]
     ready = placement.mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
     descriptor = balance.make_forward_descriptor(placement.mapping, ready, owner_push)
@@ -234,7 +249,8 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
     home = ()
     admission = None
     if execution is None:
-        q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push)
+        q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations,
+                                             owner_push=owner.flexbal_owner_push, cacheable=prepared is not None)
     else:
         # Home slots read the original planes. Only replica slots are filled by the wave.
         home = (*q1, *q2)
@@ -479,7 +495,8 @@ class W8A8Function(torch.autograd.Function):
                 weights = (*_block_quant(w1.transpose(-1, -2))[:2], *_block_quant(w2.transpose(-1, -2))[:2])
             home_weights = weights if placement and placement.uses_physical else ()
             q1, q2, replica = _execution_weights(
-                owner, weights[:2], weights[2:], placement, ctx.allocations, direct_home=bool(home_weights)
+                owner, weights[:2], weights[2:], placement, ctx.allocations,
+                direct_home=bool(home_weights), cacheable=w1 is None
             )
             weights = (*q1, *q2)
             shared = ()
@@ -704,7 +721,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     q1, q2 = pairs
                     # Publish only after admission, on the planner stream. The
                     # caller can finish shared Gate/Up while the ranks exchange.
-                    buffer._balance.publish_mx(q1[0], q2[0], q1[1], q2[1], mapping, workspace[-8:])
+                    _publish_mx(buffer, q1, q2, mapping, workspace[-8:], cacheable=prepared is not None)
             if parallel:
                 caller.wait_stream(planner_stream)
                 placement.forward_execution = execution

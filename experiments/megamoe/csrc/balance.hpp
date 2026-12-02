@@ -28,7 +28,7 @@ public:
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
                    c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner);
     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
-                    c10::optional<torch::Tensor> admission);
+                    c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0);
     torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false);
     void close();
     uint32_t aic_workers() const { return platform_.aic; }
@@ -47,7 +47,7 @@ private:
     PlatformInfo platform_;
     MegaMoeBalance::KernelConfig config_;
     MegaMoeBalance::WindowLayout layout_;
-    torch::Tensor context_, admission_result_;
+    torch::Tensor context_, admission_result_, publication_cache_;
 };
 
 }  // namespace deepep::megamoe::bf16

@@ -99,8 +99,15 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
                 if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
             }
         }
+        auto* publication = reinterpret_cast<__gm__ uint64_t*>(cfg.publicationCache);
+        uint32_t resident = 0;
+        if (publication && cfg.publicationEpoch &&
+            ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
+            resident = static_cast<uint32_t>(ReadGmByPassDCache(publication + 1));
+        }
+        const uint32_t missing = selected & ~resident;
         for (uint32_t expert = 0; expert < cfg.home; ++expert) {
-            if (!(selected & (1U << expert))) continue;
+            if (!(missing & (1U << expert))) continue;
             const auto publish = [&](GM_ADDR data, GM_ADDR scales, uint64_t plane, uint64_t offset) __aicore__ {
                 const uint64_t begin = expert * plane;
                 GM_ADDR target = regions[cfg.rank] + offset + begin * 2;
@@ -111,6 +118,12 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
             publish(second, output2, layout.weight2Elements, layout.weight2Offset);
         }
         barrier();
+        // Record only completed publications. The next launch on this plan
+        // may select additional owners or replace the weight direction.
+        if (publication && lane == 0) {
+            WriteGmByPassDCache(publication + 1, uint64_t(resident | selected));
+            WriteGmByPassDCache(publication, cfg.publicationEpoch);
+        }
         PipeBarrier<PIPE_ALL>();
         pipe.Destroy();
     }

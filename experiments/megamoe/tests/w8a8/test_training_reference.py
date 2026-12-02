@@ -251,6 +251,25 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         assert (grad == expected).all()
 
 
+def test_owner_publication_epoch_tracks_weight_identity_and_version():
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    epochs = []
+    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])))
+    mapping = torch.zeros(1, dtype=torch.int32)
+    q1 = (torch.zeros(1), torch.zeros(1))
+    q2 = (torch.zeros(1), torch.zeros(1))
+
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    q1[0].add_(1)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+
+    assert epochs == [1, 1, 2, 3, 0, 3]
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype):
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")

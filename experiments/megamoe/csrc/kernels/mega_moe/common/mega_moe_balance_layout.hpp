@@ -93,6 +93,8 @@ struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
     uint64_t admission{};
+    uint64_t publicationCache{};
+    uint64_t publicationEpoch{};
 };
 
 }  // namespace MegaMoeBalance
