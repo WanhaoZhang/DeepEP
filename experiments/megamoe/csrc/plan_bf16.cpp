@@ -303,11 +303,12 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
 }
 
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
-                   bool weight_before_gmm2, int ranks_per_node)
+                   bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages)
     : address_(address),
       bytes_(bytes),
       rank_(rank),
       world_size_(world_size),
+      udma_stages_(weight_before_gmm2 ? udma_stages : 0),
       weight_before_gmm2_(weight_before_gmm2),
       ranks_per_node_(ranks_per_node)
 {
@@ -344,6 +345,7 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
                   "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
+    tiling.udmaStages = udma_stages_;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
     const auto host =

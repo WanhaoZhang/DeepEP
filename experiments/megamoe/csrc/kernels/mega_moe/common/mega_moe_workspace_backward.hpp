@@ -4,6 +4,7 @@
 
 #pragma once
 #include "mega_moe_bf16_layout.hpp"
+#include "mega_moe_transport.hpp"
 #include "mega_moe_bf16_wave_plan.hpp"
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGA_MOE_WORKSPACE_HD __host_aicore__
@@ -22,7 +23,8 @@ struct BackwardWorkspaceLayout {
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
-                                                            uint32_t vectorCores)
+                                                            uint32_t vectorCores,
+                                                            uint32_t udmaStages = MegaMoeTransport::kBF16Default)
         : doOffset(0),
           recomputeGateOffset(0),
           recomputeUpOffset(0),
@@ -61,7 +63,7 @@ struct BackwardWorkspaceLayout {
             offset += vectorCores * (n / 2) * sizeof(float);
         }
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if (recompute) {
+        if (recompute && (udmaStages & MegaMoeTransport::BackwardCombine)) {
             // The P1 fence releases both recomputed activation planes. Wider dX
             // bands amortize the all-core handoff and cover more peer rows per PUT phase.
             const uint64_t nTiles = (h + 255) / 256;
@@ -87,7 +89,8 @@ struct BackwardWorkspaceLayout {
         aivReadyOffset = offset;
         offset += AlignUp(4, 32);
         hDoneOffset = offset;
-        offset += AlignUp(4, 32);
+        // P1 arrivals, shared activation, replayed TopK weights and shared dX completion.
+        offset += AlignUp(4 * sizeof(int32_t), 32);
         dhpReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);
         dzReadyOffset = offset;
@@ -105,7 +108,7 @@ struct BackwardWorkspaceLayout {
     template <typename Tiling>
     MEGA_MOE_WORKSPACE_HD explicit BackwardWorkspaceLayout(const Tiling& t, uint32_t splitExperts, uint32_t vectorCores)
         : BackwardWorkspaceLayout(t.expertPerRank, t.maxOutputSize, t.k, t.n, splitExperts, t.savedGateUpMode,
-                                  vectorCores)
+                                  vectorCores, t.udmaStages)
     {
     }
 };

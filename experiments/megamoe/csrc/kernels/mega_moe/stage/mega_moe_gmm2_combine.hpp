@@ -457,7 +457,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
         // Training assigns the complete row band to the paired AIV1.
-        if (params.workspaceInfo.savedRoutesPtr && GetSubBlockIdx() == 1U) {
+        if (params.workspaceInfo.combineRowsReady && GetSubBlockIdx() == 1U) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
@@ -482,7 +482,8 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                     ++end;
                 DrainCombineRowBuffers(rowSequence, rowBufferCount);
                 MegaMoeUrma::PutForwardRows(dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
-                                            route.dstRankId, GetBlockIdx() / GetTaskRation(), [&](uint32_t j) __aicore__ {
+                                            route.dstRankId, GetBlockIdx() / GetTaskRation(),
+                                            [&](uint32_t j) __aicore__ {
                                                 return CombineImpl::GetCombineDstRowIndex(
                                                     CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                                             });
@@ -978,7 +979,8 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
     static_assert(!SourceGmm1Fused || (IsWaveFlagGrained && !IsShared && !IsLayered),
                   "Fused GMM1 readiness requires routed wave counters");
     static_assert(std::is_same_v<ElementA, __fp8e4m3>, "Activation must be __fp8e4m3");
-    static_assert(std::is_same_v<ElementB, __fp4e2m1x2>, "Weight must be __fp4e2m1x2");
+    static_assert(std::is_same_v<ElementB, __fp4e2m1x2> || (IsShared && std::is_same_v<ElementB, __fp8e4m3>),
+                  "Weights must be packed FP4 or native FP8 for a shared expert");
 
     using GmmConfig =
         GmmKernel::Config<true, 0, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,

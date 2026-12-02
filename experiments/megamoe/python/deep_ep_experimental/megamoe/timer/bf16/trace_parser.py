@@ -38,6 +38,7 @@ def decode(path, rank):
         not in (
             p.FIXED_NAMES.index("AIV_RESET") + 1,
             p.FIXED_NAMES.index("AIV_SAVE_DISPATCH_WEIGHTS") + 1,
+            p.FIXED_NAMES.index("AIV_BW_SHARED_ADD") + 1,
             len(p.FIXED_NAMES),
         )
         or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), len(p.DYNAMIC_NAMES))

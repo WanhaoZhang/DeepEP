@@ -81,20 +81,23 @@ class SharedMXLinear(torch.autograd.Function):
     """Dense shared projection using independently quantized forward, dgrad and wgrad operands."""
 
     @staticmethod
-    def forward(ctx, x, weight):
+    def forward(ctx, x, weight, weight_quant=None):
         ctx.save_for_backward(x, weight)
-        return mx_matmul(feature_quant(x), feature_quant(weight))
+        ctx.weight_quant = weight_quant or feature_quant
+        return mx_matmul(feature_quant(x), ctx.weight_quant(weight))
 
     @staticmethod
     def backward(ctx, dy):
         x, weight = ctx.saved_tensors
-        dx = mx_matmul(feature_quant(dy), feature_quant(weight.T))
+        dx = mx_matmul(feature_quant(dy), ctx.weight_quant(weight.T))
         dw = mx_matmul(token_quant(dy), token_quant(x))
-        return dx, dw
+        return (dx, dw, None)[: len(ctx.needs_input_grad)]
 
 
 @torch.no_grad()
-def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16"):
+def run_reference(
+    inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16", weight_quant=None
+):
     """Return route results and rank-local weight gradients on CPU."""
     if save_mode not in ("mxfp8", "none"):
         raise ValueError("W8A8 training supports mxfp8 and none")
@@ -104,6 +107,7 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
     # Use the original BF16 inputs for both independent directions.
     if any(t.dtype != torch.bfloat16 for t in (x, dy, w1, w2)):
         raise TypeError("X, dY, W1 and W2 must be BF16")
+    weight_quant = weight_quant or feature_quant
     indices = [(ids == expert_start + i).nonzero(as_tuple=True) for i in range(w1.size(0))]
     result = dict(
         ids=ids,
@@ -120,10 +124,10 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
             continue
         xr, do, prob = (value.to(device) for value in (x[rows], dy[rows], p[rows, slots, None]))
         w1e, w2e = w1[expert].to(device), w2[expert].to(device)
-        x_feature, w1_forward = feature_quant(xr), feature_quant(w1e)
+        x_feature, w1_forward = feature_quant(xr), weight_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
         forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
-        y = mx_matmul(feature_quant(forward_hp), feature_quant(w2e))
+        y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
 
         clip_source = None
         if save_mode == "mxfp8":
@@ -133,7 +137,7 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
             z = mx_matmul(x_feature, w1_forward)
 
         do_feature = feature_quant(do)
-        dhp = mx_matmul(do_feature, feature_quant(w2e.T))
+        dhp = mx_matmul(do_feature, weight_quant(w2e.T))
         h = _swiglu_fp32(z, swiglu_limit, clip_source)
         hp = (h * prob.float()).to(z.dtype)
         dz = _swiglu_backward_fp32(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
@@ -144,7 +148,7 @@ def run_reference(inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=
         # scheme B takes both directions directly from the dispatched BF16.
         x_wgrad = decode_feature(x_feature) if x_wire == "mxfp8" else xr
         result["dw1"][expert].copy_(mx_matmul(token_quant(dz), token_quant(x_wgrad)).cpu())
-        dx = mx_matmul(feature_quant(dz), feature_quant(w1e.T))
+        dx = mx_matmul(feature_quant(dz), weight_quant(w1e.T))
         result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu()))
 
     if products:

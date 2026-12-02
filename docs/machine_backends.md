@@ -100,13 +100,16 @@ print(buffer.machine_type, buffer.machine_selection)
 `TOPO_FILE_DESC` 按 topo 边声明解释；有 Clos 且无 NPU Mesh 的设备选择 `global_clos`。
 Mesh+Clos 还需已核对的 Mesh+Clos board 规则（0x03/0x07）。完整四卡 Mesh 域与 board `0x6c`
 共同选择 `mesh_pcie`；主机 NIC 的 `d2h` 声明不算 NPU Clos。
-缺省文件缺失时可回退到 Mesh+Clos 及 `0x6c` 的
-DCMI board 规则；DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
+缺省文件缺失时按 DCMI board 自动选择：`0x03/0x07` 为 `mesh_clos`，
+`0x46/0x48` 为 `global_clos`，`0x6c` 为 `mesh_pcie`。已有文件仍优先按拓扑判断。
+板号只决定 DeepEP 后端；后续 SHMEM 根据硬件信息自动生成 RootInfo 并建链，
+无需创建 `/etc/hccl_rootinfo.json`，但仍需驱动提供的 topo 文件及相应硬件查询可用。
+DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
 不完整拓扑报错，要求显式指定，不能仅凭“16 卡”或某一 EID 位推断机型。
 `rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
-现场没有可靠 rootinfo 时使用 `machine_type="global_clos"` 或 `"mesh_clos"`。显式选择跳过
+现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
@@ -227,6 +230,36 @@ SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace
 此变更需要按原构建流程重新编译安装 native 扩展；旧库缺少查询方法会拒绝初始化。
 映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
 NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
+
+## Global Clos V2 的 notify 与通信核数
+
+UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
+通信、独立 layout 及 expand 的核数仍由 `num_sms` 决定。融合 layout/notify 时整个融合
+kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
+
+```python
+recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
+    x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,
+    num_sms=8, notify_num_sms=32, do_expand=True,
+)
+# handle.num_sms == 8; handle.num_channels == 32
+```
+
+`notify_num_sms=None`（省略）在 fresh UDMA peer 调用中取32，在 cached 调用中继承
+handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached 中仍继承 handle。
+非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
+布局，纯同步 cached notify 仍使用通信核数，plan 如需重建则按逻辑 channel 数启动。
+普通展开和非展开都支持；aggregate/通信重叠流水模式仍要求通信核数等于 channel 数。
+MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
+
+`combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
+`handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
+仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
+
+带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
+可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
+每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
+与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
 ## 生命周期
 

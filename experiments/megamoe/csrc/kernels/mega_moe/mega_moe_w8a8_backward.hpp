@@ -23,6 +23,7 @@
 #include "../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
+#include "common/mega_moe_replay_peer_range.hpp"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -143,7 +144,7 @@ private:
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
         // The dY GET and dX PUT for a QP must have the same AIV producer.
-        return VCore() % 2 == 1;
+        if (a.udmaStages & MegaMoeTransport::BackwardCombine) return VCore() % 2 == 1;
 #endif
         return VCore() % 2 == 0;
     }
@@ -196,8 +197,9 @@ private:
     __aicore__ inline void PublishDy();
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
-    __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset,
-                                     uint64_t dst, uint32_t rowBytes);
+    __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
+                                     uint32_t rowBytes,
+                                     MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
     __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert);
     template <class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
@@ -367,8 +369,8 @@ __aicore__ inline void FusedTrain::PublishDy()
     if (!a.dispatchBf16) {
         const auto publish = [&](uint64_t source, uint64_t offset) __aicore__ {
             auto data = reinterpret_cast<uint64_t>(Peer(a.rank, offset));
-            MegaMoeSharedBF16::QuantizeFeatures(source, {data, data + uint64_t(a.maxTokens) * a.hidden},
-                                                a.tokens, a.hidden, VCore(), VCores());
+            MegaMoeSharedBF16::QuantizeFeatures(source, {data, data + uint64_t(a.maxTokens) * a.hidden}, a.tokens,
+                                                a.hidden, VCore(), VCores());
         };
         publish(a.x, peer.xq);
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX);
@@ -387,21 +389,20 @@ __aicore__ inline void FusedTrain::PublishDy()
 // A canonical interval may straddle peers; every row is addressed by its source token.
 template <bool WaitForCompletion>
 __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset,
-                                             uint64_t dst, uint32_t rowBytes)
+                                             uint64_t dst, uint32_t rowBytes, MegaMoeTransport::Stage stage)
 {
     for (uint32_t first = 0; first < count;) {
         const uint32_t rank = records.GetValue(first * a.mapStride);
         uint32_t end = first + 1;
         while (end < count && uint32_t(records.GetValue(end * a.mapStride)) == rank) ++end;
-        auto sourceRow = [&](uint32_t row) __aicore__ -> uint32_t {
-            return records.GetValue((first + row) * a.mapStride + 1);
-        };
+        auto sourceRow = [&](uint32_t row)
+                             __aicore__ -> uint32_t { return records.GetValue((first + row) * a.mapStride + 1); };
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if (rank != a.rank) {
+        if ((a.udmaStages & stage) && rank != a.rank) {
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
-            MegaMoeUrma::GetIndexedRows<8, WaitForCompletion>(Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset),
-                end - first, rowBytes, rank, VCore() / 2,
-                reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
+            MegaMoeUrma::GetIndexedRows<8, WaitForCompletion>(
+                Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset), end - first, rowBytes, rank,
+                VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
         } else
 #endif
         {
@@ -454,13 +455,15 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
         if (a.dispatchBf16) {
-            FetchRows(records, rows, peer.replayX, a.replayRows + uint64_t(begin) * a.hidden * 2, a.hidden * 2);
+            FetchRows(records, rows, peer.replayX, a.replayRows + uint64_t(begin) * a.hidden * 2, a.hidden * 2,
+                      MegaMoeTransport::BackwardRedispatch);
         } else {
             const uint64_t offset = uint64_t(begin) * a.hidden;
             // The matching scale pass on each peer/QP retires both GET streams.
-            FetchRows<false>(records, rows, peer.replayX, a.xq + offset, a.hidden);
-            FetchRows(records, rows, peer.replayX + uint64_t(a.maxTokens) * a.hidden,
-                      a.sx + offset / 32, a.hidden / 32);
+            FetchRows<false>(records, rows, peer.replayX, a.xq + offset, a.hidden,
+                             MegaMoeTransport::BackwardRedispatch);
+            FetchRows(records, rows, peer.replayX + uint64_t(a.maxTokens) * a.hidden, a.sx + offset / 32, a.hidden / 32,
+                      MegaMoeTransport::BackwardRedispatch);
         }
     };
     if (expert < a.experts) {

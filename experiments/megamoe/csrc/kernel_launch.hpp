@@ -14,7 +14,7 @@ extern "C" void mega_moe_kernel_do(uint32_t block_dim, uint32_t ub_bytes, void* 
                                    uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
                                    uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums,
                                    uint8_t* workspace, uint8_t* timer, const uint8_t* tiling_host, uint64_t ffts_addr,
-                                   const MegaMoeImpl::SharedBF16Args* shared);
+                                   bool shared_weight_fp8, const MegaMoeImpl::SharedBF16Args* shared);
 
 extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context,
                                                   uint8_t* x, uint8_t* ids, uint8_t* p, uint8_t* w1, uint8_t* w2,

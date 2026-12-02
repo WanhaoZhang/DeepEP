@@ -636,9 +636,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
         return;
     }
     MegaMoeBF16Routing::GatherTopkWeightsFallback(params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx,
-                                                 params_.peermemInfo.ptrRoutedTopkWeights, uint64_t(m_) * topK_,
-                                                 aivCoreIdx_, blockAivNum_, TopkWeightCopyBuf_.Get<TopkWeightBitsT>(),
-                                                 TOPK_WEIGHT_COPY_ELEMENTS);
+                                                  params_.peermemInfo.ptrRoutedTopkWeights, uint64_t(m_) * topK_,
+                                                  aivCoreIdx_, blockAivNum_, TopkWeightCopyBuf_.Get<TopkWeightBitsT>(),
+                                                  TOPK_WEIGHT_COPY_ELEMENTS);
 }
 
 template <typename TopkWeightT>
@@ -816,22 +816,22 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         savedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.workspaceInfo.ptrA) + savedRow * k_);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
-    if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_) {
+    if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) && source != rankId_) {
         GM_ADDR dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
         auto* symmetric = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, params_.peermemInfo.payloadOffset);
         auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(x0.GetPhyAddr());
         Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-            MegaMoeUrma::GetIndexedRows<8>(dst + uint64_t(first) * k_ * 2, symmetric, count, k_ * 2,
-                source, blockIdx_, wqe, EVENT_ID3,
+            MegaMoeUrma::GetIndexedRows<8>(
+                dst + uint64_t(first) * k_ * 2, symmetric, count, k_ * 2, source, blockIdx_, wqe, EVENT_ID3,
                 [&](uint32_t i) __aicore__ -> uint32_t { return uint32_t(indices.GetValue(i)) / topK_; });
         });
         if (params_.workspaceInfo.ptrA)
-            MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrA + savedRow * k_ * 2, dst,
-                uint64_t(rows) * k_ * 2, 0, 1, x0.template ReinterpretCast<uint8_t>());
+            MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrA + savedRow * k_ * 2, dst, uint64_t(rows) * k_ * 2, 0,
+                                        1, x0.template ReinterpretCast<uint8_t>());
         if (waveWeights_) {
             auto* src = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
-            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT),
-                src, nullptr, rows * sizeof(TopkWeightT), source, blockIdx_);
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), src, nullptr,
+                                                       rows * sizeof(TopkWeightT), source, blockIdx_);
             aclshmemx_udma_qp_quiet(source, blockIdx_);
         }
         return;
@@ -1101,7 +1101,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t returnOffset = params_.peermemInfo.ptrD - params_.peermemInfo.ptrBase;
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (params_.tilingData->routeWeightBeforeGmm2 && source != rankId_) {
+            if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) && source != rankId_) {
                 const auto dst = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, returnOffset);
                 const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
                 MegaMoeUrma::PutSpan(dst + remoteRow * rowBytes,

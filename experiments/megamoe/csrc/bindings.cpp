@@ -8,13 +8,16 @@
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 8;
+    module.attr("api_protocol") = 11;
     module.attr("quantized_enabled") = true;
+    module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
+    module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
@@ -47,16 +50,12 @@ PYBIND11_MODULE(_C, module)
         .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
-    module.def("buffer_size", [](int64_t ep, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden) {
-        return deepep::megamoe::buffer_size(ep, experts, tokens, topk, hidden);
-    });
-    module.def(
-        "w8a8_training_buffer_size",
-        [](int64_t ep, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, bool save_dispatched_x) {
-            return deepep::megamoe::buffer_size(ep, experts, tokens, topk, hidden, true, save_dispatched_x);
-        },
-        py::arg("ep"), py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
-        py::arg("save_dispatched_x") = true);
+    module.attr("paired_gate_up_max_tokens") = MegaMoeOptimizedImpl::W4A8_PAIRED_GATE_UP_MAX_TOKENS;
+    module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
+               py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false);
+    module.def("w8a8_training_buffer_size", &deepep::megamoe::w8a8_training_buffer_size, py::arg("ep"),
+               py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
+               py::arg("save_dispatched_x") = true);
     using deepep::megamoe::StreamAllocations;
     using deepep::megamoe::W8A8ForwardState;
     py::class_<StreamAllocations>(module, "_StreamAllocations")
@@ -74,18 +73,31 @@ PYBIND11_MODULE(_C, module)
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
-                      uint64_t, int64_t>())
-        .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
-                      uint64_t, int64_t, bool, int64_t>())
-        .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("ids"), py::arg("p"), py::arg("w1"),
-             py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("timer"), py::arg("shared_w1"), py::arg("shared_w2"),
-             py::arg("shared_s1"), py::arg("shared_s2"), py::arg("out"),
-             py::arg("shared_mx") = std::vector<torch::Tensor>{})
+                      uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t>(),
+             py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
+             py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
+             py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
+             py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
+             py::arg("workspace_hint") = py::none(), py::arg("w8a8_training") = false, py::arg("max_recv_tokens") = 0)
+        .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
+             py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
+             py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
+             py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
+             py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{})
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
-             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false, py::arg("replica") = c10::nullopt)
-        .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);
+             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt)
+        .def("enable_compute_replay", &Plan::enable_compute_replay)
+        .def("disable_compute_replay", &Plan::disable_compute_replay)
+        .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
+        .def("prepare_local_compute", &Plan::prepare_local_compute, py::arg("data"), py::arg("scales"),
+             py::arg("counts"))
+        .def("local_compute_output", &Plan::local_compute_output)
+        .def_property_readonly("optimized_available", &Plan::optimized_available)
+        .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
+        .def_property_readonly("workspace_tensor", &Plan::workspace_tensor);
     using deepep::megamoe::W8A8BackwardPlan;
     module.def("w8a8_backward_buffer_size", &deepep::megamoe::w8a8_backward_buffer_size, py::arg("world"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"), py::arg("replay") = false);
@@ -99,7 +111,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false,
+             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
@@ -121,9 +133,9 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("dw2", &BackwardResult::dw2)
         .def_readonly("timer", &BackwardResult::timer);
     py::class_<BF16Plan>(module, "BF16Plan")
-        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int>(), py::arg("address"), py::arg("bytes"),
-             py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0)
+        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t>(), py::arg("address"),
+             py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
+             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = MegaMoeTransport::kBF16Default)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),

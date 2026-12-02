@@ -617,18 +617,19 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     const uint32_t first = (mm.blockIdx < startBlockIdx ? mm.blockIdx + mm.blockNum : mm.blockIdx) - startBlockIdx;
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (mm.subBlockIdx == 0) {
+        if (mm.subBlockIdx == 0 && (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine)) {
             // All N tiles in this interval have reached GM.
             const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
-            MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx, rowBase + band.start,
-                                                band.count);
+            MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
+                                                rowBase + band.start, band.count);
             const auto experts = params.tilingData->expertPerRank;
             const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                 reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
             auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
             const uint32_t rowBytes = n * sizeof(bfloat16_t);
             MegaMoeBF16Impl::VisitCanonicalPeerRows(
-                prefix, params.tilingData->epWorldSize, experts, expertIdx, rowBase + band.start, rowBase + band.start + band.count,
+                prefix, params.tilingData->epWorldSize, experts, expertIdx, rowBase + band.start,
+                rowBase + band.start + band.count,
                 [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
                     const uint64_t dstRow =
                         uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;

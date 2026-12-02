@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 #pragma once
 #include <cstdint>
+#include "mega_moe_transport.hpp"
 #include "mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -19,7 +20,8 @@ struct TrainParams {
     uint64_t xt, sxt, dt, sdt, zt, szt, bt, sbt;
     uint32_t mapStride;  // Number of int32 fields in each saved route record.
     uint32_t ranksPerNode;
-    uint64_t dispatchBf16;
+    uint32_t dispatchBf16;
+    uint32_t udmaStages;
     uint64_t pipeline;
     uint64_t balanceMap, balanceOffset, balanceEpoch, replica;
     MegaMoeImpl::SharedBF16Args shared;

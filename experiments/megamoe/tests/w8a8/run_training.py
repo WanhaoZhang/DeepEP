@@ -3,6 +3,7 @@
 """Run W8A8 training precision, timing and optional Timer capture with torchrun."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -31,11 +32,25 @@ def arguments():
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
     parser.add_argument("--route-key", choices=("balanced", "skew"), default="skew")
+    parser.add_argument(
+        "--weight-quant",
+        choices=("2d", "1d"),
+        default="2d",
+        help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
+    )
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
+    for stage in (
+        "forward-dispatch",
+        "forward-combine",
+        "backward-redispatch",
+        "backward-dispatch",
+        "backward-combine",
+    ):
+        parser.add_argument("--" + stage, choices=("mte", "udma"))
     parser.add_argument("--shared-expert", choices=("off", "fused", "separate"), default="off")
     parser.add_argument("--shared-precision", choices=("mxfp8", "bf16"), default="mxfp8")
     parser.add_argument("--shared-backward", choices=("fused", "framework"), default="framework")
@@ -47,7 +62,9 @@ def arguments():
     )
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
-        "--framework-rebuild", action="store_true", help="Rebuild X and p in the selected wire format with the framework callback"
+        "--framework-rebuild",
+        action="store_true",
+        help="Rebuild X and p in the selected wire format with the framework callback",
     )
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
     parser.add_argument("--max-recv-tokens", type=int)
@@ -125,13 +142,14 @@ def main():
     sys.path.insert(0, str(test_dir / "bf16"))
     import torch
     import torch.distributed as dist
-    from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe
+    from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches, grouped_samples
+    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, block_quant
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -143,6 +161,7 @@ def main():
     precision = args.skip != "precision"
     branch = BranchTimers()
     op = None
+    weight_hooks = ExitStack()
     try:
         inputs = make_inputs(args, rank, world, global_tokens=precision)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
@@ -179,6 +198,27 @@ def main():
         leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
+        shared_blocks = reference_weight_quant = None
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record()
+        prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
+        if args.weight_quant == "2d":
+            if shared_weights and args.shared_precision == "mxfp8":
+                shared_blocks = BlockWeights()
+                with torch.no_grad():
+                    shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
+                    shared_blocks.prepare(shared_weights[1])
+                shared_blocks.install(weight_hooks)
+
+            # Independently quantize the original BF16 view, including W.T, for the oracle.
+            def reference_weight_quant(weight):
+                return block_quant(weight)[:2]
+
+        end.record()
+        end.synchronize()
+        prepare_ms = start.elapsed_time(end)
+
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
         operator_shared = args.shared_expert == "fused" or external_forward
         op = SymmBuffer(
@@ -203,6 +243,11 @@ def main():
             flexbal_fixed_owner=args.flexbal_fixed_owner,
             flexbal_owner_push=args.flexbal_owner_push,
             fuse_shared_and_redispatch=args.fuse_shared_and_redispatch,
+            forward_dispatch=args.forward_dispatch,
+            forward_combine=args.forward_combine,
+            backward_redispatch=args.backward_redispatch,
+            backward_dispatch=args.backward_dispatch,
+            backward_combine=args.backward_combine,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
@@ -250,11 +295,17 @@ def main():
             op.shared_backward = framework_backward
         op.prepare(args.seq)
 
-        def local_mlp(local_x, local_w1, local_w2):
+        def local_mlp(local_x, local_w1, local_w2, *, reference=False):
             import torch.nn.functional as F
 
             gate_weight, up_weight = local_w1[0].chunk(2)
-            project = SharedMXLinear.apply if args.shared_precision == "mxfp8" else F.linear
+            if args.shared_precision == "mxfp8":
+                quant = reference_weight_quant if reference else (shared_blocks.get if shared_blocks else None)
+
+                def project(x, w):
+                    return SharedMXLinear.apply(x, w, quant)
+            else:
+                project = F.linear
             activation = activate(project(local_x, gate_weight).float(), project(local_x, up_weight).float())
             return project(activation.bfloat16(), local_w2[0])
 
@@ -315,6 +366,7 @@ def main():
                 *(shared_weights if operator_shared else ()),
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
+                prepared_weights=prepared_weights,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -347,6 +399,8 @@ def main():
             return result
 
         report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
+        report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
+
         def check_microbatch(values, placement, check):
             ref_inputs, expert_start = inputs, rank * args.expert_per_rank
             if placement:
@@ -372,6 +426,7 @@ def main():
                 args.save_gmm1_output,
                 args.swiglu_limit,
                 x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
+                weight_quant=reference_weight_quant,
             )
             if placement and not placement.is_identity:
                 owner_gradients(partial, placement.snapshot, rank, report_group)
@@ -381,7 +436,7 @@ def main():
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
             if shared_weights:
-                sy = local_mlp(x, *shared_weights)
+                sy = local_mlp(x, *shared_weights, reference=True)
                 sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared_weights), dy)
                 reference["y"] = (reference["y"].float() + sy.detach().cpu().float()).bfloat16()
                 reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
@@ -434,7 +489,7 @@ def main():
                 from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
 
                 fixed = run_reference(inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
-                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8")
+                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8", weight_quant=reference_weight_quant)
                 check["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
                 del fixed
 
@@ -465,7 +520,7 @@ def main():
                 report,
                 forward,
                 lambda y: torch.autograd.grad(y, leaves, dy),
-                (w1, w2, *shared_weights),
+                shared_weights,
                 branch,
                 report_group,
                 kernel_samples,
@@ -532,6 +587,7 @@ def main():
         if not passed:
             raise AssertionError(f"W8A8 validation failed: see {args.output / 'report.json'}")
     finally:
+        weight_hooks.close()
         if op is not None:
             op.destroy()
         dist.destroy_process_group()
