@@ -98,7 +98,8 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
         DataCopyPad(map, sourceMap, DataCopyExtParams{1, mapBytes, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        SyncFunc<HardEvent::MTE2_S>();
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
         uint32_t selected = 0;
         for (uint32_t peer = 0; peer < cfg.world; ++peer) {
@@ -108,7 +109,8 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
                 if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
             }
         }
-        SyncFunc<HardEvent::S_MTE2>();
+        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
         auto* publication = reinterpret_cast<__gm__ uint64_t*>(regions[cfg.rank] + layout.publicationOffset);
         uint32_t resident = 0;
         if (cfg.publicationEpoch && ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
