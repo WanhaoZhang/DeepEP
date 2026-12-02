@@ -132,7 +132,8 @@ struct MxReplica {
 
     __aicore__ inline void Pull(GM_ADDR const* windows, uint64_t base, uint32_t rank, uint32_t h, uint32_t f,
                                 GM_ADDR w1, GM_ADDR s1, GM_ADDR w2, GM_ADDR s2, uint32_t ub, bool backward, uint32_t projection = 2,
-                                uint32_t scratchBytes = 1024) const
+                                uint32_t scratchBytes = 1024, uint32_t firstRow = 0,
+                                uint32_t limitRow = UINT32_MAX) const
     {
         if (!desc) return;
         PipeBarrier<PIPE_ALL>();
@@ -157,7 +158,7 @@ struct MxReplica {
                                  + uint64_t(expert % home) * plane * 2;
                 const auto data = (m ? w2 : w1) + slot * plane;
                 const auto scale = (m ? s2 : s1) + slot * plane / 32;
-                for (uint32_t row = 0; row < rows; row += 256) {
+                for (uint32_t row = firstRow; row < rows && row < limitRow; row += 256) {
                     if (pushed) {
                         while (ReadGmByPassDCache(InboxLine(src, plane, worker)) < int32_t(row / 256 + 1)) {}
                         DataSyncBarrier<MemDsbT::ALL>();
