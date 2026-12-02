@@ -31,7 +31,7 @@ def decode(path, rank):
     with_waves = header[1] in wave_phase
     if header[0] != p.MAGIC or (header[1] != p.VERSION and wave_phase.get(header[1]) != header[4]):
         raise ValueError(f"{path}: unsupported training Timer protocol")
-    fixed_count = header[5]
+    fixed_count, dynamic_count = header[5:7]
     if (
         header[4] not in (0, 1)
         or fixed_count
@@ -40,10 +40,11 @@ def decode(path, rank):
             p.FIXED_NAMES.index("AIV_SAVE_DISPATCH_WEIGHTS") + 1,
             len(p.FIXED_NAMES),
         )
-        or header[6:8] != [len(p.DYNAMIC_NAMES), p.METADATA_WORDS]
+        or dynamic_count not in (p.DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), len(p.DYNAMIC_NAMES))
+        or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
-    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count)
+    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count, dynamic_count=dynamic_count)
     if len(raw) != layout["elements"]:
         raise ValueError(f"{path}: training Timer size differs from header")
     phase = "forward" if header[4] == 0 else "backward"
@@ -51,7 +52,7 @@ def decode(path, rank):
     for core in range(layout["cores"]):
         group, engine, sub = core_info(core)
         slots = [(name, i, None, None) for i, name in enumerate(p.FIXED_NAMES[:fixed_count])]
-        for family, name in enumerate(p.DYNAMIC_NAMES):
+        for family, name in enumerate(p.DYNAMIC_NAMES[:dynamic_count]):
             count = raw[layout["counts"] + core * layout["count_stride"] + family]
             if not 0 <= count <= layout["capacity"]:
                 raise ValueError(f"rank={rank} core={core} {name}: Timer overflow ({count})")
@@ -68,7 +69,7 @@ def decode(path, rank):
             if family is not None:
                 offset = (
                     layout["metadata"]
-                    + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * p.METADATA_WORDS
+                    + ((core * dynamic_count + family) * layout["capacity"] + index) * p.METADATA_WORDS
                 )
                 first, second, tile, depth, columns, context, parent = raw[offset : offset + p.METADATA_WORDS]
                 mask = (1 << 32) - 1
