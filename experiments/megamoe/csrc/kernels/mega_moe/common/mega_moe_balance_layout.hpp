@@ -17,7 +17,8 @@ constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
-constexpr uint32_t kForwardDescriptorWords = 8;
+constexpr uint32_t kForwardDescriptorWords = 10;
+constexpr uint32_t kReplicaCacheLineWords = 8;
 constexpr uint32_t kCopyElements = 4096;
 
 // Serial-number comparison, including UINT32_MAX -> 0. Every rank executes
@@ -51,7 +52,7 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
 struct WindowLayout {
     uint64_t counterOffset;
     uint64_t epochOffset, activeOffset, tileReadyOffset;
-    uint64_t controlBytes;
+    uint64_t publicationOffset, controlBytes;
     uint64_t weight1Offset, weight2Offset, grad1Offset, grad2Offset;
     uint64_t weight1Elements, weight2Elements;
     uint64_t totalBytes;
@@ -62,8 +63,9 @@ struct WindowLayout {
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
           activeOffset(epochOffset + (replicas ? 64 : 0)),
           tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
-          controlBytes(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
-                      (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
+          publicationOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
+                            (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
+          controlBytes(Align(publicationOffset + 64)),
           weight1Offset(controlBytes),
           weight2Offset(weight1Offset + Align(uint64_t(home) * 2 * ffn * hidden * 2)),
           grad1Offset(weight2Offset + Align(uint64_t(home) * hidden * ffn * 2)),
@@ -75,7 +77,7 @@ struct WindowLayout {
     }
 };
 
-// Forward descriptor is an int64[8] tensor so the Python/C++/device ABI does
+// Forward descriptor is an int64 tensor so the Python/C++/device ABI does
 // not depend on packed struct alignment. ready uses [2, physical, aic, 16]
 // int32 words; the first word in each 64-byte producer line is its ready bit.
 enum ForwardDescriptorWord : uint32_t {
@@ -87,13 +89,14 @@ enum ForwardDescriptorWord : uint32_t {
     kHomeExperts = 5,
     kPhysicalExperts = 6,
     kAicWorkers = 7,
+    kReplicaCache = 8,
+    kPublicationOffset = 9,
 };
 
 struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
     uint64_t admission{};
-    uint64_t publicationCache{};
     uint64_t publicationEpoch{};
 };
 

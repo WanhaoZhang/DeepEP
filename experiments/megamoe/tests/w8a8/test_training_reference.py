@@ -270,6 +270,30 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
     assert epochs == [1, 1, 2, 3, 0, 3]
 
 
+def test_resident_replica_storage_is_shared_across_directions_with_private_launch_flags():
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda mapping, ready, push, cache: mapping)
+    owner = SimpleNamespace(_balance=balance, _mx_replica_scratch=None, fuse_shared_and_redispatch=True,
+                            gmm1_save_type="mxfp8", _udma_stages=0)
+    mapping = torch.empty((8, 2), dtype=torch.int32)
+
+    def planes(widths):
+        return tuple((torch.empty((1, rows, cols)), torch.empty((1, rows, cols // 32))) for rows, cols in widths)
+
+    first = implementation._physical_weight_planes(
+        owner, mapping, *planes(((512, 768), (768, 256))), direct_home=True, cacheable=True
+    )
+    second = implementation._physical_weight_planes(
+        owner, mapping, *planes(((768, 512), (256, 768))), direct_home=True, cacheable=True
+    )
+    for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
+        assert forward.data_ptr() == backward.data_ptr()
+        assert forward.shape != backward.shape
+    assert first[2][1] is not second[2][1]
+    assert first[2][2] is second[2][2]
+    assert first[2][2].shape == (2, 1, 2, 8)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype):
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")

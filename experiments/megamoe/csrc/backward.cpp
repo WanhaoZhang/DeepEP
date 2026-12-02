@@ -330,7 +330,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                     balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),
                     "Invalid FlexBal gradient window");
         TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
-        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
         a.replica = inputAddress(*replica);
         a.balanceMap = inputAddress(*balance_map);
         a.balanceOffset = balance_offset;

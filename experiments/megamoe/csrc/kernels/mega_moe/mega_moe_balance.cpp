@@ -99,10 +99,9 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
                 if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
             }
         }
-        auto* publication = reinterpret_cast<__gm__ uint64_t*>(cfg.publicationCache);
+        auto* publication = reinterpret_cast<__gm__ uint64_t*>(regions[cfg.rank] + layout.publicationOffset);
         uint32_t resident = 0;
-        if (publication && cfg.publicationEpoch &&
-            ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
+        if (cfg.publicationEpoch && ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
             resident = static_cast<uint32_t>(ReadGmByPassDCache(publication + 1));
         }
         const uint32_t missing = selected & ~resident;
@@ -117,13 +116,15 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
             publish(first, output1, layout.weight1Elements, layout.weight1Offset);
             publish(second, output2, layout.weight2Elements, layout.weight2Offset);
         }
-        barrier();
-        // Record only completed publications. The next launch on this plan
-        // may select additional owners or replace the weight direction.
-        if (publication && lane == 0) {
+        // Join local copiers before publishing the new epoch. The existing
+        // rank barrier makes both the payload and the epoch visible to peers.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (lane == 0) {
             WriteGmByPassDCache(publication + 1, uint64_t(resident | selected));
             WriteGmByPassDCache(publication, cfg.publicationEpoch);
         }
+        barrier();
         PipeBarrier<PIPE_ALL>();
         pipe.Destroy();
     }

@@ -197,32 +197,46 @@ def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False):
     owner._balance.publish_mx(*planes, mapping, admission, epoch)
 
 
+def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False):
+    balance = owner._balance
+    home = q1[0].shape[0]
+    ready = mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
+    inputs = (*q1, *q2)
+    shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
+    tags = None
+    if (cacheable and direct_home and not owner_push and owner.fuse_shared_and_redispatch
+            and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
+            and all(length % 256 == 0 for length in q1[0].shape[1:])):
+        # Neither saved-MX forward nor direct-home backward retains these
+        # operands for a later kernel. Both directions have the same byte sizes.
+        if owner._mx_replica_scratch is None:
+            scratch = tuple(value.new_empty((value.numel() * 2,)) for value in inputs)
+            tags = mapping.new_zeros((2, home, balance.aic_workers, 8), dtype=torch.int64)
+            owner._mx_replica_scratch = scratch, tags
+        scratch, tags = owner._mx_replica_scratch
+        planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
+    else:
+        planes = tuple(value.new_empty(shape) for value, shape in zip(inputs, shapes))
+        if not direct_home:
+            for result, source in zip(planes, inputs):
+                result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
+    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, tags)
+    return planes[:2], planes[2:], (descriptor, ready) if tags is None else (descriptor, ready, tags)
+
+
 def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
                        cacheable=False):
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
-    balance = owner._balance
     if not owner_push:
         _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
-    home = q1[0].shape[0]
-    ready = placement.mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
-    descriptor = balance.make_forward_descriptor(placement.mapping, ready, owner_push)
-
-    def physical(tensor):
-        result = tensor.new_empty((2 * home, *tensor.shape[1:]))
-        # Preserve packed MX values and scales on the native byte-copy path.
-        if not direct_home:
-            result[:home].view(torch.uint8).copy_(tensor.view(torch.uint8))
-        return result
-
-    first = tuple(physical(value) for value in q1)
-    second = tuple(physical(value) for value in q2)
-    # Newly allocated tensors, the ready lines and descriptor all belong to the
-    # current launch stream. Remember their producer for saved-tensor hooks.
-    allocations.remember((*first, *second, descriptor, ready))
+    first, second, replica = _physical_weight_planes(
+        owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home, cacheable=cacheable
+    )
+    allocations.remember((*first, *second, *replica))
     placement.mapping.record_stream(torch.npu.current_stream())
-    return first, second, (descriptor, ready)
+    return first, second, replica
 
 
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None, prepared=None):
@@ -595,14 +609,6 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     return state
 
 
-def _prepare_rank_forward(buffer, mapping, pairs):
-    home = pairs[0][0].shape[0]
-    ready = mapping.new_zeros((2, 2 * home, buffer._balance.aic_workers, 16))
-    descriptor = buffer._balance.make_forward_descriptor(mapping, ready, False)
-    first, second = (tuple(t.new_empty((2 * home, *t.shape[1:])) for t in pair) for pair in pairs)
-    return first, second, (descriptor, ready)
-
-
 def validate_shared(buffer, sw1, sw2, match):
     if buffer.num_shared_experts == 0:
         if sw1 is not None or sw2 is not None:
@@ -685,7 +691,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     buffer._planner_stream.wait_stream(caller)
                     buffer._prepare(bs, experts=2 * e)
                     pairs = home_planes if prepared is None else tuple(w.forward_pair for w in prepared)
-                    execution = _prepare_rank_forward(buffer, outputs[1], pairs)
+                    execution = _physical_weight_planes(
+                        buffer, outputs[1], *pairs, direct_home=True, cacheable=prepared is not None
+                    )
                     with torch.no_grad():
                         qx = _shared_operand(x)
                         caller.wait_event(weights_ready)

@@ -148,8 +148,6 @@ void BalancePlan::enable_rank_planner()
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        MegaMoeBalance::kRankWindowBytes, 0, MegaMoeBalance::kRankWindowBytes));
     admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
-    publication_cache_ = torch::empty({2}, context_.options().dtype(torch::kInt64));
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(publication_cache_.data_ptr(), 16, 0, 16));
     rank_enabled_ = true;
 }
 
@@ -233,11 +231,7 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
                 w2.numel() == int64_t(config_.home * layout_.weight2Elements) &&
                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
     auto cfg = config_;
-    if (publication_cache_.defined()) {
-        cfg.publicationCache = reinterpret_cast<uint64_t>(publication_cache_.data_ptr());
-        cfg.publicationEpoch = publication_epoch;
-        Record(publication_cache_);
-    }
+    cfg.publicationEpoch = publication_epoch;
     if (admission) {
         CheckTensor(*admission, 1, "rank admission");
         TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
@@ -251,7 +245,8 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
     Record(context_);
 }
 
-torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push)
+torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
+                                                    c10::optional<torch::Tensor> replica_cache)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
@@ -260,12 +255,23 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
                     ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
                     ready.size(3) == MegaMoeBalance::kReadyLineInts,
                 "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
+    if (replica_cache) {
+        CheckTensor(*replica_cache, 4, "resident replica cache");
+        TORCH_CHECK(!owner_push && replica_cache->device() == context_.device() &&
+                    replica_cache->scalar_type() == torch::kInt64 &&
+                    replica_cache->sizes() == at::IntArrayRef({2, config_.replicas, platform_.aic,
+                                                                MegaMoeBalance::kReplicaCacheLineWords}),
+                    "resident replica cache must be int64 [2, replica_slots, aic_workers, 8]");
+        Record(*replica_cache);
+    }
     const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
         static_cast<int64_t>(config_.baseOffset),
         owner_push ? -static_cast<int64_t>(layout_.grad1Offset) : static_cast<int64_t>(layout_.weight1Offset),
         static_cast<int64_t>(owner_push ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
-        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic)};
+        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
+        replica_cache ? reinterpret_cast<int64_t>(replica_cache->data_ptr()) : 0,
+        static_cast<int64_t>(layout_.publicationOffset)};
     // A device allocation may reuse storage still referenced by earlier work on
     // this stream. Enqueue the write on that same stream and let the copy retain
     // the pinned source until DMA completes.
@@ -284,7 +290,6 @@ void BalancePlan::close()
 {
     address_ = 0;
     context_ = torch::Tensor();
-    publication_cache_ = torch::Tensor();
 }
 
 }  // namespace deepep::megamoe::bf16

@@ -17,6 +17,7 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
+#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
@@ -385,7 +386,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     if (flags) staging.narrow(0, 0, flags).zero_();
 #endif
     if (replica) {
-        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
         inputs.RecordIfForeign(*replica);
     }
     auto launch = &mega_moe_w8a8_training_forward_do;

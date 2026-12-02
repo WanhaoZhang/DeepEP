@@ -140,6 +140,7 @@ struct MxReplica {
         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
         auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
+        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
         for (uint32_t slot = home; slot < slots; ++slot) {
             const int expert = ReadGmByPassDCache(map + rank * slots + slot);
             if (expert < 0) continue;
@@ -158,7 +159,30 @@ struct MxReplica {
                                  + uint64_t(expert % home) * plane * 2;
                 const auto data = (m ? w2 : w1) + slot * plane;
                 const auto scale = (m ? s2 : s1) + slot * plane / 32;
-                for (uint32_t row = firstRow; row < rows && row < limitRow; row += 256) {
+                const uint32_t end = rows < limitRow ? rows : limitRow;
+                uint32_t row = firstRow;
+                uint64_t epoch = 0, key = 0;
+                uint32_t prefix = 0;
+                __gm__ uint64_t* resident = nullptr;
+                if (cache && row < end) {
+                    resident = cache + ((m * (slots - home) + slot - home) * workers + worker) *
+                                           kReplicaCacheLineWords;
+                    auto* sourceEpoch = reinterpret_cast<__gm__ uint64_t*>(
+                        windows[expert / home] + base + desc[kPublicationOffset]);
+                    epoch = ReadGmByPassDCache(sourceEpoch);
+                    key = (uint64_t(expert) << 32) | (uint64_t(backward) << 31) | transferBytes;
+                    if (epoch && ReadGmByPassDCache(resident) == epoch && ReadGmByPassDCache(resident + 1) == key) {
+                        prefix = static_cast<uint32_t>(ReadGmByPassDCache(resident + 2));
+                    } else {
+                        WriteGmByPassDCache(resident, uint64_t(0));
+                    }
+                    if (prefix > row) {
+                        row = prefix < end ? prefix : end;
+                        DataSyncBarrier<MemDsbT::ALL>();
+                        WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256));
+                    }
+                }
+                for (; row < end; row += 256) {
                     if (pushed) {
                         while (ReadGmByPassDCache(InboxLine(src, plane, worker)) < int32_t(row / 256 + 1)) {}
                         DataSyncBarrier<MemDsbT::ALL>();
@@ -175,6 +199,11 @@ struct MxReplica {
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     DataSyncBarrier<MemDsbT::ALL>();
                     WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256 + 1));
+                }
+                if (resident && epoch && end > prefix && firstRow <= prefix) {
+                    WriteGmByPassDCache(resident + 1, key);
+                    WriteGmByPassDCache(resident + 2, uint64_t(end));
+                    WriteGmByPassDCache(resident, epoch);
                 }
             }
         }
