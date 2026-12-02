@@ -22,7 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
 extern "C" void mega_moe_shared_gate_up_do(uint32_t, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                            uint32_t, uint32_t, uint32_t);
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
@@ -210,7 +210,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
                             int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
-                            c10::optional<torch::Tensor> probabilities)
+                            c10::optional<torch::Tensor> probabilities, bool rank_prefix)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -238,7 +238,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     }
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture, proportional, signature.has_value(), signature.value_or(0),
+                   config_.baseOffset + layout_.totalBytes, capture, proportional, rank_prefix, signature.has_value(), signature.value_or(0),
                    probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
                    probabilities && probabilities->scalar_type() == torch::kFloat);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);

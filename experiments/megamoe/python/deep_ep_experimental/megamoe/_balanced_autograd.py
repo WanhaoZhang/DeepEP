@@ -5,6 +5,7 @@
 import torch
 from torch.autograd.function import once_differentiable
 from .validation import collective_check
+from ._rank_plan import RANK_PLANNERS
 
 
 @torch.no_grad()
@@ -111,7 +112,7 @@ class BalancedBF16Function(torch.autograd.Function):
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_control
             signature = None if error else (ctx.sequence, call.save_type, call.limit, bool(shared))
-            if owner.planner in ("moonep_rank", "moonep_rank_proportional"):
+            if owner.planner in RANK_PLANNERS:
                 rank_control(owner, "balanced backward", error, signature)
             else:
                 collective_check(owner.group, "balanced backward", error, signature)

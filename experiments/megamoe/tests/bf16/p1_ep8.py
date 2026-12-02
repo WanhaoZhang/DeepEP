@@ -97,6 +97,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("gate", "quick", "performance", "trace"), required=True)
     parser.add_argument("--arms", choices=("A", "B", "C", "C-fused"), nargs="+", required=True)
+    parser.add_argument("--planner", choices=("moonep_rank_proportional", "moonep_rank_prefix_proportional"),
+                        default="moonep_rank_proportional")
     parser.add_argument("--routes", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -127,10 +129,10 @@ def main(argv=None):
                       intermediate_hidden=P1.ffn, need_grad=True, gmm1_save_type="bf16",
                       save_dispatched_x=False, max_recv_tokens=P1.capacity)
         buf = (BalancedBF16Buffer(dist.group.WORLD, **common, replica_slots=P1.home,
-                                  planner="moonep_rank_proportional", gradient_return="tile",
+                                  planner=args.planner, gradient_return="tile",
                                   fuse_shared_and_redispatch=fused) if on
                else SymmBuffer(dist.group.WORLD, **common, mma_type="bf16xbf16"))
-        report = dict(arm=arm, rank=rank, phase=args.phase, input_sha256={**hashes, **{
+        report = dict(arm=arm, rank=rank, phase=args.phase, planner=args.planner if on else "fixed_owner", input_sha256={**hashes, **{
             f"ids{i}": fingerprint(torch.from_numpy(a)) for i, a in enumerate(logical)}}, checks={}, routes={})
         diagnostic = False
         if rank == 0:
