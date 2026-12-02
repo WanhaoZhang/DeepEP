@@ -13,7 +13,7 @@ enum PipelineFlag : uint32_t {
     DX_SEQUENCE = 5,
     WGRAD_READY = 6,
     DW_DONE = 7,
-    DECODE_DONE = 8,
+    DX_DP_RETURNED = 8,
     DISPATCH_ROW_READY = 9,
     DISPATCH_EXPERT_DONE = 10,
     D_WGRAD_READY = 11,
@@ -72,6 +72,27 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count)
 {
     for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, 1);
+}
+
+// Owner AIV0 lanes produce both dX and dP in the fused MTE path. Publish the
+// same phase-1 signal as RankFence after all of those writes retire. AIV1 can
+// continue owner SUM and joins all peers at the final storage-reuse fence.
+__aicore__ inline void FusedTrain::FenceReturnedDxDp()
+{
+    const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
+    PublishFlag(DX_DP_RETURNED, 0, worker, 1);
+    WaitWorkers(DX_DP_RETURNED, 0, workers);
+    for (uint32_t rank = worker; rank < a.world; rank += workers) {
+        auto* send = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.world + a.rank) * 64));
+        WriteGmByPassDCache(send, int32_t(a.generation));
+    }
+    for (uint32_t rank = 0; rank < a.world; ++rank) {
+        auto* received = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(a.world + rank) * 64));
+        while (ReadGmByPassDCache(received) < int32_t(a.generation)) {}
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 #include "stage/mega_moe_w8a8_dispatch_backward.hpp"
@@ -838,7 +859,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 Zero(a.dw2 + uint64_t(e) * a.hidden * a.ffn * 2, uint64_t(a.hidden) * a.ffn * 2);
             }
 
-        RankFence(1);
+        if (earlyOwner) {
+            if (!ownerLane) FenceReturnedDxDp();
+        } else {
+            RankFence(1);
+        }
         if (ownerLane) {
             if (!earlyOwner) gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         } else {

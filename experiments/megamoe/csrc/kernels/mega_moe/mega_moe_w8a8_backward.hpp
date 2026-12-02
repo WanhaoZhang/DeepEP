@@ -193,6 +193,7 @@ private:
     }
 
     __aicore__ inline void RankFence(uint32_t phase);
+    __aicore__ inline void FenceReturnedDxDp();
     __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData = false);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
     __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
