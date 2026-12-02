@@ -28,6 +28,7 @@
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_transport.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
@@ -457,7 +458,8 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
         // Training assigns the complete row band to the paired AIV1.
-        if (params.workspaceInfo.combineRowsReady && GetSubBlockIdx() == 1U) {
+        if (params.workspaceInfo.combineRowsReady && GetSubBlockIdx() == 1U &&
+            (params.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
@@ -584,6 +586,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                           uint32_t rowOffsetInExpert = 0U, int32_t* gmTileSequence = nullptr)
 {
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    constexpr uint32_t noPendingGroup = static_cast<uint32_t>(-1);
+    uint32_t pendingGroup = noPendingGroup;
     GroupSyncSlotLayout groupSyncSlotLayout{};
     if constexpr (IsLayered && !IsShared) {
         uint32_t logicalCoreCount = config.blockNum;
@@ -609,9 +613,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
 
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc,
-            Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape),
-            mLoc / config.tileM);
+        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc, Get<M_VALUE>(actualShape),
+                                           Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape), mLoc / config.tileM);
 #endif
         typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                    Get<K_VALUE>(actualShape), 0};
@@ -642,24 +645,41 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             const auto coord = workSet.scheduler.GetBlockCoord(next);
             const auto actual = workSet.scheduler.GetBlockShape(coord);
             auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(coord), Get<N_VALUE>(coord)),
-                Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
+                                       Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
             auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(coord)),
-                Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
             typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
             blockMmad.PrefetchWeight(b, sb, shape);
         }
 #endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
-            // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
+            // Batch completed FIX writes only when the next input is already ready.
+            // Each hidden tile still contributes to the counter for its own row group.
+            const uint32_t group = mLoc / L1_TILE_M_256;
+            if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
+                if (pendingGroup == noPendingGroup && loopIdx + config.blockNum < tileNum) {
+                    const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
+                    const uint32_t nextGroup = Get<M_VALUE>(next) / L1_TILE_M_256;
+                    const uint32_t nextRows =
+                        Min(uint32_t(config.m) - nextGroup * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
+                    constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
+                    const int32_t target = Ops::Base::CeilDiv(nextRows, config.activationTileM) *
+                                           Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
+                    if (nextGroup == group ||
+                        ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target) {
+                        pendingGroup = group;
+                        continue;
+                    }
+                }
+            }
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (gmmAddrInfo.combineRowsReady) {
-                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + mLoc / L1_TILE_M_256 * INT_CACHELINE, int32_t(1));
-                continue;
+            if (pendingGroup != noPendingGroup && pendingGroup != group) {
+                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroup * INT_CACHELINE, int32_t(1));
             }
-#endif
-            AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
+            AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + group * INT_CACHELINE,
+                               pendingGroup == group ? int32_t(2) : int32_t(1));
+            pendingGroup = noPendingGroup;
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(mLoc, groupSyncSlotLayout, gmmAddrInfo.gmm2CombineSyncCounter);
         } else if constexpr (IsShared && !IsLayered) {
@@ -838,12 +858,6 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
             Gmm2AicMmadGeneric<CombineQuantMode, BlockMmad, IsShared, IsLayered, NotifyCombineTileReady>(
                 localBlockMmadContext.blockMmad, workSet, gmmAddrInfo, config, startLoopIdx, tileNum, rowOffsetInExpert,
                 gmTileSequence);
-        }
-    } else if constexpr (NotifyCombineTileReady) {
-        if (GetSubBlockIdx() == 1U && !gmmAddrInfo.combineRowsReady) {
-            using MakeLayoutC = typename KernelConfig::MakeLayoutC;
-            CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
-                                                     *gmTileSequence, config, startLoopIdx, tileNum);
         }
     }
 }

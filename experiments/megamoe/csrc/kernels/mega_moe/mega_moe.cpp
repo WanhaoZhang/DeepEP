@@ -34,7 +34,8 @@ __schedmode__(1) __global__
                                        GM_ADDR weight_scales2, GM_ADDR shared_weight1, GM_ADDR shared_weight2,
                                        GM_ADDR shared_weight_scales1, GM_ADDR shared_weight_scales2, GM_ADDR y,
                                        GM_ADDR expert_token_nums, GM_ADDR workspace, GM_ADDR timer,
-                                       MegaMoeTilingData tiling, uint64_t ffts_addr, MegaMoeImpl::SharedBF16Args shared)
+                                       MegaMoeTilingData tiling, uint64_t ffts_addr, MegaMoeImpl::SharedBF16Args shared,
+                                       GM_ADDR staging)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -57,6 +58,7 @@ __schedmode__(1) __global__
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);
+        op.BindForwardStaging(staging);
         op.ProcessWithSharedMX(shared);
     }
 #endif
@@ -67,7 +69,8 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling_host, uint64_t ffts_addr, bool shared_weight_fp8, const MegaMoeImpl::SharedBF16Args* shared)
+    const uint8_t* tiling_host, uint64_t ffts_addr, bool shared_weight_fp8, const MegaMoeImpl::SharedBF16Args* shared,
+    uint8_t* staging)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
@@ -76,27 +79,27 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
         mega_moe_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, *shared);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4 && shared_weight_fp8) {
         mega_moe_kernel<true, false, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, *shared);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, *shared);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4) {
         mega_moe_kernel<true, false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, *shared);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else {
         mega_moe_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, *shared);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     }
 }
 
@@ -293,4 +296,4 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ti
             training_saved_state, dispatch_output, backward_workspace, timer, tiling);
     }
 }
-#endif // !DEEPEP_MEGAMOE_W8A8_TUNED_ONLY
+#endif  // !DEEPEP_MEGAMOE_W8A8_TUNED_ONLY

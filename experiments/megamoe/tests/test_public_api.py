@@ -11,6 +11,25 @@ from api_test_support import Tensor, quantized_backend as quantized_backend, wei
 from deep_ep_experimental.megamoe.validation import collective_check
 
 
+@pytest.mark.parametrize("mma_type", ["bf16xbf16", "fp8xfp8"])
+def test_inference_combine_transport(backend, mma_type):
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.training_udma_qps = Mock(return_value=32)
+    kwargs = {"mma_type": mma_type, "need_grad": False}
+    if mma_type == "bf16xbf16":
+        kwargs["max_recv_tokens"] = 34
+    args = (backend.buffer.group, 4, 17, 2, 1024, 256)
+    for engine, mask in ((None, 0), ("mte", 0), ("udma", 2)):
+        buf = api.SymmBuffer(*args, forward_combine=engine, **kwargs)
+        try:
+            assert buf._udma_stages == mask
+        finally:
+            buf.destroy()
+    with pytest.raises(ValueError, match="backward stages require training"):
+        api.SymmBuffer(*args, backward_combine="udma", **kwargs)
+
+
 @pytest.mark.parametrize("ranks_per_node", [0, 1, 2])
 def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
     backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)

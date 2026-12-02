@@ -171,7 +171,6 @@ private:
                                                   uint32_t rows, int32_t& ping,
                                                   MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
-#ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline void FindDxSlotReaders(uint64_t slotBytes, uint32_t (&last)[2])
     {
         MegaMoeBF16Impl::PreparedExpertCursor cursor;
@@ -190,7 +189,6 @@ private:
             }
         }
     }
-#endif
     __aicore__ inline void UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo, uint32_t phase, uint32_t expertIdx,
                                               int64_t rowBase = -1);
     __aicore__ inline void UnpermuteBackward();
@@ -206,7 +204,7 @@ private:
     __aicore__ inline void GMM1RecomputePhase();
     template <bool TransW, bool GmOutput>
     __aicore__ inline void GMM2GradPhase();
-    template <bool TransW, bool ExpertReady, bool UseUdma = false>
+    template <bool TransW, bool ExpertReady>
     __aicore__ inline void GMM1GradPhase();
     template <bool TransW>
     __aicore__ inline void GMM1GradReuseDOPhase();
@@ -278,7 +276,6 @@ private:
     uint32_t subBlockIdx_ = GetSubBlockIdx();
     int32_t dispatchCopyElementsPerPing_ = 0;
     int32_t vecSetSyncCom_ = 0;
-    uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     int64_t cumMRows_ = 0;
     int64_t preOffset_ = 0;
@@ -988,7 +985,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
 }
 
 template <typename TopkWeightT>
-template <bool TransW, bool ExpertReady, bool UseUdma>
+template <bool TransW, bool ExpertReady>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
 {
     if constexpr (ExpertReady) {
@@ -998,10 +995,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
         using WeightLayout = std::conditional_t<TransW, RowMajor, ColumnMajor>;
         Bf16GMMAddrInfo gmmAddrInfo{};
         uint32_t startBlockIdx = 0;
-        vecSetSyncCom_ = 0;
-        gmm2PingPongIdx_ = 0;
-#ifdef DEEPEP_MEGAMOE_UDMA
-        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, UseUdma> gmm1Params;
+        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> gmm1Params;
         auto* ready = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady);
         uint32_t generation = 0;
         const bool expertReady = MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
@@ -1009,11 +1003,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
         uint32_t lastReader[2]{};
         int32_t completedExpert = -1;
         if constexpr (g_coreType == AscendC::AIC) {
-            if (UseUdma && expertReady) FindDxSlotReaders(slotBytes, lastReader);
+            if (expertReady) FindDxSlotReaders(slotBytes, lastReader);
         }
-#else
-        BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, false> gmm1Params;
-#endif
         cumMRows_ = 0;
         preOffset_ = 0;
         // P2 GEMM produces packed dX: canonical dZ @ W1 is
@@ -1026,42 +1017,34 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
                 continue;
             }
             UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_GMM1GRAD, expertIdx);
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if constexpr (UseUdma) {
-                const uint32_t rows = Get<M_VALUE>(problemShape_);
-                auto chunk = problemShape_;
-                const auto dz = gmmAddrInfo.aGlobal;
-                for (uint32_t row = 0; row < rows; row += bwWs_.dxBandRows, ++generation) {
-                    const uint32_t slot = generation % 2;
-                    const uint32_t epoch = generation / 2;
-                    auto* flags = ready + slot * 2;
-                    if constexpr (g_coreType == AscendC::AIC) {
-                        // Every AIV publishes in expert order after its last activation read and dZ store.
-                        const uint32_t needed =
-                            generation < 2 && lastReader[slot] > expertIdx ? lastReader[slot] : expertIdx;
-                        if (expertReady && static_cast<int32_t>(needed) > completedExpert) {
-                            auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady);
-                            WaitUntilGmFlagAtLeast(dzReady + needed * INT_CACHELINE, 2 * blockNum_);
-                            completedExpert = static_cast<int32_t>(needed);
-                        }
-                        WaitUntilGmFlagAtLeast(flags + 1, static_cast<int32_t>(epoch * blockNum_));
+            const uint32_t rows = Get<M_VALUE>(problemShape_);
+            auto chunk = problemShape_;
+            const auto dz = gmmAddrInfo.aGlobal;
+            for (uint32_t row = 0; row < rows; row += bwWs_.dxBandRows, ++generation) {
+                const uint32_t slot = generation % 2;
+                const uint32_t epoch = generation / 2;
+                auto* flags = ready + slot * 2;
+                if constexpr (g_coreType == AscendC::AIC) {
+                    // Every AIV publishes in expert order after its last activation read and dZ store.
+                    const uint32_t needed =
+                        generation < 2 && lastReader[slot] > expertIdx ? lastReader[slot] : expertIdx;
+                    if (expertReady && static_cast<int32_t>(needed) > completedExpert) {
+                        auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady);
+                        WaitUntilGmFlagAtLeast(dzReady + needed * INT_CACHELINE, 2 * blockNum_);
+                        completedExpert = static_cast<int32_t>(needed);
                     }
-                    Get<M_VALUE>(chunk) = Min(rows - row, bwWs_.dxBandRows);
-                    gmmAddrInfo.aGlobal = dz + uint64_t(row) * n_ * sizeof(bfloat16_t);
-                    GMM1GradCombineGM(gmm1Params, params_, chunk, gmmAddrInfo, bwWs_.ptrDX + slot * slotBytes,
-                                      startBlockIdx, expertIdx, flags, row, epoch + 1);
-                    if constexpr (g_coreType == AscendC::AIV) {
-                        if (subBlockIdx_ == 0) {
-                            PipeBarrier<PIPE_ALL>();
-                            AtomicAdd(flags + 1, int32_t(1));
-                        }
+                    WaitUntilGmFlagAtLeast(flags + 1, static_cast<int32_t>(epoch * blockNum_));
+                }
+                Get<M_VALUE>(chunk) = Min(rows - row, bwWs_.dxBandRows);
+                gmmAddrInfo.aGlobal = dz + uint64_t(row) * n_ * sizeof(bfloat16_t);
+                GMM1GradCombineGM(gmm1Params, params_, chunk, gmmAddrInfo, bwWs_.ptrDX + slot * slotBytes,
+                                  startBlockIdx, expertIdx, flags, row, epoch + 1);
+                if constexpr (g_coreType == AscendC::AIV) {
+                    if (subBlockIdx_ == 0) {
+                        PipeBarrier<PIPE_ALL>();
+                        AtomicAdd(flags + 1, int32_t(1));
                     }
                 }
-            } else
-#endif
-            {
-                GMM1GradCombine<0>(gmm1Params, params_, problemShape_, gmmAddrInfo, startBlockIdx, vecSetSyncCom_,
-                                   expertIdx, 0, gmm2PingPongIdx_);
             }
             cumMRows_ += Get<M_VALUE>(problemShape_);
         }
@@ -1762,11 +1745,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
             }
             // Pair-local events cover only local tiles; P2/P3 require every AIV's dZ stores.
             const int32_t p1ReadyTarget = 2 * static_cast<int32_t>(blockNum_);
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (!(params_.tilingData->udmaStages & MegaMoeTransport::BackwardCombine) ||
-                !MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2))
-#endif
-            {
+            if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2)) {
                 MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_SYNC_WAIT);
                 while (ReadGmByPassDCache(bwFlagAiv1Ready_) < p1ReadyTarget) {
                     const int64_t start = GetSystemCycle();
@@ -1793,8 +1772,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
     // ---- P2: packed dX GEMM + Combine (AIC + AIV0) ----
     // Saved modes wait for each expert's dzReady, compute dW2, and retire
     // all AIC dO readers before overwriting dO with GM dX. AIV0 waits for
-    // that expert's dxReady before Combine. save=none uses AIV0 UB output
-    // after the full P1 barrier; each AIV enters after its own P1 loop.
+    // that expert's dxReady before Combine. Recompute uses two GM row
+    // bands, each released after its senders finish reading it.
     if (useGmDataGrad) {
         if (params_.tilingData->transW) {
             GMM1GradPhase<true, true>();
@@ -1803,40 +1782,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         }
     } else {
         if (params_.tilingData->transW) {
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (params_.tilingData->udmaStages & MegaMoeTransport::BackwardCombine)
-                GMM1GradPhase<true, false, true>();
-            else
-#endif
-                GMM1GradPhase<true, false>();
+            GMM1GradPhase<true, false>();
         } else {
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (params_.tilingData->udmaStages & MegaMoeTransport::BackwardCombine)
-                GMM1GradPhase<false, false, true>();
-            else
-#endif
-                GMM1GradPhase<false, false>();
-        }
-    }
-    if constexpr (g_coreType == AscendC::AIC) {
-        if (!useGmDataGrad) {
-            // Tail sync: ensure AIV0 consumed every dX tile before P3/P4.
-
-            if (vecSetSyncCom_ == 1) {
-                {
-                    MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT);
-                    WaitForVector(0);
-                }
-            } else if (vecSetSyncCom_ >= 2) {
-                {
-                    MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT);
-                    WaitForVector(gmm2PingPongIdx_);
-                }
-                {
-                    MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT);
-                    WaitForVector(1 - gmm2PingPongIdx_);
-                }
-            }
+            GMM1GradPhase<false, false>();
         }
     }
 
@@ -1872,7 +1820,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
         // AIVs for the empty-expert zero fill so no single core clears a
         // complete weight plane and the writes overlap the AIC GEMMs.
         ClearEmptyExpertGradWeights();
-        // Every AIV0 may still be sending dX tiles into a peer's ptrD while
+        // Every AIV0 may still be sending dX rows into a peer's ptrD while
         // its paired AIV1 has finished its P1 epilogue and empty-expert clear.
         // Do not publish cross-rank completion until all local AIV pipelines
         // are drained and every local AIV has reached this point; otherwise a peer can start

@@ -62,8 +62,7 @@ struct BackwardWorkspaceLayout {
             wideDpOffset = offset;
             offset += vectorCores * (n / 2) * sizeof(float);
         }
-#ifdef DEEPEP_MEGAMOE_UDMA
-        if (recompute && (udmaStages & MegaMoeTransport::BackwardCombine)) {
+        if (recompute) {
             // The P1 fence releases both recomputed activation planes. Wider dX
             // bands amortize the all-core handoff and cover more peer rows per PUT phase.
             const uint64_t nTiles = (h + 255) / 256;
@@ -82,7 +81,6 @@ struct BackwardWorkspaceLayout {
                 offset += AlignUp(ringBytes, 512);
             }
         }
-#endif
         controlOffset = offset;
         dispatchReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);

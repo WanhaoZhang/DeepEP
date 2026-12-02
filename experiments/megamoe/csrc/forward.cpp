@@ -25,18 +25,35 @@
 
 namespace deepep::megamoe {
 
+static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const torch::TensorOptions& options)
+{
+    const int64_t readyBytes = (CeilDiv<int64_t>(t.maxOutputSize, 256) + t.moeExpertPerRank) * 64;
+    int64_t dispatchScratch = 0;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
+        const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
+        dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
+    }
+#endif
+    auto staging = torch::empty({readyBytes + dispatchScratch}, options.dtype(torch::kUInt8));
+    staging.narrow(0, 0, readyBytes).zero_();
+    return staging;
+}
+
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
-    c10::optional<double> activation_clamp, const std::vector<torch::Tensor>& shared_mx)
+    c10::optional<double> activation_clamp, const std::vector<torch::Tensor>& shared_mx, uint32_t udma_stages)
 {
     TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
                                                   *activation_clamp <= std::numeric_limits<float>::max()),
                 "activation_clamp must be None or finite positive FP32");
-    TORCH_CHECK(use_optimized || (!requires_optimized_ && !activation_clamp.has_value() && !compute_replay_),
+    const bool is_a8w4 = weight1.scalar_type() == torch::kUInt8;
+    if (!is_a8w4) use_optimized = false;
+    TORCH_CHECK(use_optimized || (!requires_optimized_ && (!is_a8w4 || !activation_clamp) && !compute_replay_),
                 "The requested MegaMoE mode requires the optimized kernel");
     TORCH_CHECK(!local_buffer_.defined() || compute_replay_,
                 "Local compute requires prepare_local_compute before forward; communication is forbidden");
@@ -59,7 +76,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be float32");
-    const bool is_a8w4 = weight1.scalar_type() == torch::kUInt8;
     if (timer.has_value()) {
 #ifndef DEEPEP_MEGAMOE_TIMER
         TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
@@ -183,13 +199,16 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         }
         SharedBF16Launch local(shared, x, 0, StreamAllocations{}, false, false, platform_.block_dim);
         auto launch_tiling = tiling_;
+        launch_tiling.udmaStages = udma_stages;
+        if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
         if (local.args.mxW2.data) ConfigureSharedMXRouting(launch_tiling, platform_.ub);
+        auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
                            ptr(weight_scales1), ptr(weight_scales2), opt(shared_weight1), opt(shared_weight2),
                            opt(shared_weight_scales1), opt(shared_weight_scales2), ptr(y), ptr(expert_tokens),
                            ptr(workspace_), opt(timer), reinterpret_cast<const uint8_t*>(&launch_tiling), ffts_,
-                           shared_weight_fp8, &local.args);
+                           shared_weight_fp8, &local.args, staging.defined() ? ptr(staging) : nullptr);
     }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
@@ -348,34 +367,22 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }
-    torch::Tensor staging;
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const int64_t lanes = platform_.aic;
-    const int64_t maxWire = AlignUp(2 * h, int64_t{512}) + AlignUp(4 * k, int64_t{512}) + 512;
-    const int64_t readyBytes = ((capacity + 255) / 256 + e) * 64;
-    const int64_t flags = (udma_stages & MegaMoeTransport::ForwardCombine) ? readyBytes : 0;
-    const int64_t scratch = (udma_stages & MegaMoeTransport::ForwardDispatch)
-                                ? lanes * tiling.dispatchBufferConfig.bufferCount * maxWire
-                                : 0;
-    if (flags + scratch) staging = torch::empty({flags + scratch}, options.dtype(torch::kUInt8));
-    if (flags) staging.narrow(0, 0, flags).zero_();
-#endif
+    auto staging = AllocateW8ForwardStaging(tiling, options);
     auto launch = &mega_moe_w8a8_training_forward_do;
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == 32768 &&
-        local.args.f == 2560 && local.args.gateUp && !local.args.recompute &&
-        UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit,
-                     bool(local.args.mxW2.data), save_gate_up, !save_dispatched_x,
-                     dispatch_bf16, fp32_topk)) launch = &mega_moe_w8a8_training_forward_tuned_do;
+    if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == 32768 && local.args.f == 2560 &&
+        local.args.gateUp && !local.args.recompute &&
+        UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit, bool(local.args.mxW2.data),
+                      save_gate_up, !save_dispatched_x, dispatch_bf16, fp32_topk))
+        launch = &mega_moe_w8a8_training_forward_tuned_do;
 #endif
 #ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
     deepep::megamoe::bench::AlignLaunch(stream.stream());
 #endif
-    launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
-                                      ptr(ids), ptr(p), ptr(w1), ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts),
-                                      ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales), ptr(saved.routes),
-                                      ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling),
-                                      ffts_, ptr(saved.timer), &local.args);
+    launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1),
+           ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch),
+           ptr(saved.scales), ptr(saved.routes), ptr(saved.gate_up), ptr(staging),
+           reinterpret_cast<const uint8_t*>(&tiling), ffts_, ptr(saved.timer), &local.args);
     return saved;
 }
 

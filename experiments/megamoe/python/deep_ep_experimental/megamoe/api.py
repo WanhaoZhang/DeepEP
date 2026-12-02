@@ -153,15 +153,16 @@ class SymmBuffer:
             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
         error = None
         try:
-            udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
-            if udma_available:
+            stage_transport = bf16 or mma_type == "fp8xfp8"
+            udma_available = stage_transport and hasattr(_extension(), "training_udma_qps")
+            if need_grad and udma_available:
                 ext = _extension()
                 udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
             for i, engine in enumerate(stages):
                 if engine not in (None, "mte", "udma"):
-                    raise ValueError("Training transport must be mte or udma")
-                if engine is not None and not need_grad:
-                    raise ValueError("Stage transport settings require a training buffer")
+                    raise ValueError("Stage transport must be mte or udma")
+                if engine is not None and (not stage_transport or (i >= 2 and not need_grad)):
+                    raise ValueError("Transport settings require W8A8 or BF16; backward stages require training")
                 if engine == "udma" and not udma_available:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
                 if engine == "udma":
@@ -1073,7 +1074,7 @@ def _run(
             b._prepare(data.shape[0], capturing=capturing)
             native_args = ()
             optimized = getattr(b._plan, "optimized_available", False)
-            if activation_clamp is not None and not optimized:
+            if activation_clamp is not None and not optimized and b.mma_type != "fp8xfp8":
                 raise ValueError("Activation clamp requires an optimized MegaMoE plan")
             if tiled and (not optimized or (shared[0] is not None and shared[0].dtype == torch.uint8)):
                 w1, s1 = l1_weights.select_legacy(fused, runtime.stream, capturing=capturing)
@@ -1085,13 +1086,16 @@ def _run(
                     raise ValueError("Cumulative stats must not alias inputs, output or timer")
                 tiled = False
             w8_shared = b.mma_type == "fp8xfp8" and shared[0] is not None
-            use_optimized = optimized and not w8_shared and (tiled or w1.dtype == torch.float8_e4m3fn)
+            use_optimized = optimized and b.mma_type == "fp8xfp4" and (tiled or w1.dtype == torch.float8_e4m3fn)
             if use_optimized or activation_clamp is not None:
                 native_args = (use_optimized, activation_clamp)
-            if w8_shared and b.shared_precision == "mxfp8":
-                from ._w8a8 import _shared_operand
+            if b.mma_type == "fp8xfp8":
+                shared_mx = ()
+                if w8_shared and b.shared_precision == "mxfp8":
+                    from ._w8a8 import _shared_operand
 
-                native_args = (False, None, (*_shared_operand(shared[0]), *_shared_operand(shared[1])))
+                    shared_mx = (*_shared_operand(shared[0]), *_shared_operand(shared[1]))
+                native_args = (False, activation_clamp, shared_mx, b._udma_stages)
             result = b._plan.forward(
                 data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args
             )
