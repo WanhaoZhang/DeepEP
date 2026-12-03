@@ -85,6 +85,7 @@ DYNAMIC_NAMES = [
     "AIV_OWNER_W1_PUSH",
     "AIV_OWNER_W2_PUSH",
     "AIC_BW_SHARED_MX_GRAD",
+    "AIV_BW_SHARED_TOKEN_QUANT",
     "AIC_PIPELINE_WAIT",
     "AIV_PIPELINE_WAIT",
     "AIC_PIPELINE_PUBLISH",
@@ -99,7 +100,10 @@ def dynamic_names(count):
     before_shared = DYNAMIC_NAMES.index("AIC_BW_SHARED_MX_GRAD")
     if count == before_shared + 4:
         return DYNAMIC_NAMES[:before_shared] + DYNAMIC_NAMES[-4:]
-    if count not in (32, DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), before_shared,
+    before_shared_tokens = DYNAMIC_NAMES.index("AIV_BW_SHARED_TOKEN_QUANT")
+    if count == before_shared_tokens + 4:
+        return DYNAMIC_NAMES[:before_shared_tokens] + DYNAMIC_NAMES[-4:]
+    if count not in (32, DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), before_shared, before_shared_tokens,
                      DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT"), len(DYNAMIC_NAMES)):
         raise ValueError("unsupported training Timer dynamic family count")
     return DYNAMIC_NAMES[:count]

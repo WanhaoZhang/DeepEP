@@ -11,13 +11,17 @@ struct SharedBF16Launch {
     std::vector<torch::Tensor> scratch;
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0)
+                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
+                     bool allowBackwardTokenQuant = false)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
         bool mx = tensors.size() != base;
         const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
-        TORCH_CHECK(!mx || useRoutedQuantizedX || tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
+        const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant && !recompute &&
+                                            tensors.size() == base + 6;
+        TORCH_CHECK(!mx || useRoutedQuantizedX || quantizeBackwardTokens ||
+                        tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
                     "Incomplete shared MXFP8 expert state");
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
@@ -88,8 +92,9 @@ struct SharedBF16Launch {
                 args.mxDy = operand(m, h);
                 args.mxW1T = operand(2 * h, f);
                 args.mxW2T = operand(f, h);
-                args.mxXToken = operand(h, pad);
-                args.mxDyToken = operand(h, pad);
+                args.quantizeBackwardTokens = quantizeBackwardTokens;
+                args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
+                args.mxDyToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
                 args.mxDz = quantBuffer(2 * m * f);
                 args.mxDzToken = quantBuffer(2 * f * pad);
                 args.mxActivationToken = quantBuffer(f * pad);
