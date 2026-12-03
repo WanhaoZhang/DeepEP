@@ -16,6 +16,16 @@ def stamp(stream=None):
     return event
 
 
+def record_group_samples(samples, forward, backward):
+    """Store all scopes in forward microbatch order, including nested backward events."""
+    samples["forward"].extend(forward)
+    for name, durations in backward.items():
+        samples[name].extend(reversed(durations))
+    samples["complete"].extend(
+        fwd + bwd for fwd, bwd in zip(forward, reversed(backward["backward"]), strict=True)
+    )
+
+
 class BranchTimers:
     def __init__(self):
         self.events = None
@@ -128,7 +138,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
     wall_samples = defaultdict(list)
 
     def group(measure=False, capture=None, check=False):
-        outputs, forward_ms, backward_ms = [], [], []
+        outputs, forward_ms, backward_ms = [], [], defaultdict(list)
         forward_wall, backward_wall = [], []
         for i in range(args.microbatches):
             pace(0.002)
@@ -171,18 +181,12 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 end = stamp()
                 end.synchronize()
                 backward_wall.append((perf_counter_ns() - wall_start) / 1e6)
-                backward_ms.append(start.elapsed_time(end))
-                branch.record(start, samples)
+                backward_ms["backward"].append(start.elapsed_time(end))
+                branch.record(start, backward_ms)
         branch.events = None
         if measure:
-            backward_wall.reverse()
-            wall_samples["forward"].extend(forward_wall)
-            wall_samples["backward"].extend(backward_wall)
-            wall_samples["complete"].extend(a+b for a, b in zip(forward_wall, backward_wall, strict=True))
-            backward_ms.reverse()
-            samples["forward"].extend(forward_ms)
-            samples["backward"].extend(backward_ms)
-            samples["complete"].extend(a + b for a, b in zip(forward_ms, backward_ms, strict=True))
+            record_group_samples(wall_samples, forward_wall, {"backward": backward_wall})
+            record_group_samples(samples, forward_ms, backward_ms)
 
         if check:
             from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
@@ -234,6 +238,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
             }
             report["event_ms"] = dict(samples)
+            report["event_ms_order"] = "forward_microbatch"
             report["wall_ms"] = dict(wall_samples)
             with aligned_native_launches(op, report_group):
                 report["kernel_ms"] = kernel_samples(

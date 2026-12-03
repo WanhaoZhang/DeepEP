@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Lu Lu
 
-from collections import Counter
+from collections import Counter, defaultdict
 from types import SimpleNamespace
 
 import importlib
@@ -10,6 +10,25 @@ import pytest
 torch = pytest.importorskip("torch")
 
 reference = importlib.import_module("experiments.megamoe.tests.w8a8.training_reference")
+
+
+def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
+    from experiments.megamoe.tests.w8a8.grouped_timing import record_group_samples
+
+    samples = defaultdict(list)
+    for base in (0, 100):
+        forward = [base + t for t in (1, 2, 3)]
+        backward = {
+            "backward": [base + t for t in (30, 20, 10)],
+            "native_backward": [base + t for t in (29, 18, 7)],
+            "redispatch": [3, 2, 1],
+        }
+        record_group_samples(samples, forward, backward)
+    assert samples["forward"] == [1, 2, 3, 101, 102, 103]
+    assert samples["backward"] == [10, 20, 30, 110, 120, 130]
+    assert samples["complete"] == [11, 22, 33, 211, 222, 233]
+    assert samples["native_backward"] == [7, 18, 29, 107, 118, 129]
+    assert samples["redispatch"] == [1, 2, 3, 1, 2, 3]
 
 
 def make_inputs(p_dtype):
