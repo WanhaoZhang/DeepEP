@@ -29,6 +29,7 @@
 #include "stage/mega_moe_route_bf16.hpp"
 #include "stage/mega_moe_topk_weight_gather.hpp"
 #include "stage/mega_moe_unpermute_bf16.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 
 using namespace AscendC;
 
@@ -102,6 +103,12 @@ private:
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
+    __aicore__ inline bool TrySharedActivation();
+    __aicore__ inline __gm__ int32_t* SharedFlag(Bf16SharedForwardFlag flag, uint32_t core = 0) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(params_.tilingData->shared.waveFlags) +
+               (static_cast<uint32_t>(flag) * blockNum_ + core) * INT_CACHELINE;
+    }
     __aicore__ inline void PrepareDispatchInputs(TPipe& pipe);
     __aicore__ inline void FirstBuffInit(TPipe* tPipe);
     __aicore__ inline void ResetWorkSpaceFlagList();
@@ -140,6 +147,9 @@ private:
     __gm__ Mc2Aclnn::Bf16MoeContext* mc2Context_{nullptr};
     Bf16Params params_{};
     MegaMoeTrainTimerDevice* timer_ = nullptr;
+    MegaMoeSharedBF16::ActivationCursor sharedActivation_{};
+    uint32_t sharedProjectionReady_ = 0;
+    bool sharedActivationDone_ = false;
     TupleShape problemShape_{};
 
     GM_ADDR tokenPerExpertCurRankAddr_;
@@ -676,15 +686,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     }
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
+    const auto& local = params_.tilingData->shared;
+    const MegaMoeBF16Routing::SharedOutput shared{
+        local.output, local.w1 ? SharedFlag(Bf16SharedForwardFlag::Count) : nullptr};
     if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT>(params_.workspaceInfo.expandedRowIdxGather,
                                                       params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
                                                       coreLen, Catlass::Arch::Ascend950::UB_SIZE, params_.probsGmAddr,
-                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U)) {
+                                                      params_.tilingData->routeWeightBeforeGmm2 == 0U, shared)) {
         return;
     }
     MegaMoeBF16Routing::UnpermuteByHiddenChunk<TopkWeightT>(
         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_, coreOffset,
-        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
+        coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, shared);
 }
 
 template <typename TopkWeightT>
@@ -735,10 +748,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     // every rank's local clear has completed before any peer starts routing.
     // The 72 KiB synchronization header is persistent in this mode, so the
     // monotonically increasing generation counters remain valid across calls.
-    if constexpr (g_coreType == AscendC::AIV) {
+    const auto& shared = params_.tilingData->shared;
+    int64_t oriOverflowMode = GetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>();
+    if constexpr (g_coreType == AscendC::AIC) {
+        if (shared.w1) {
+            MegaMoeTrainTimerFixedScope stage(timer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+            Catlass::Arch::Resource<MegaMoeSharedBF16::Arch> resource;
+            MegaMoeSharedBF16::Projections(shared, resource);
+            WriteGmByPassDCache(SharedFlag(Bf16SharedForwardFlag::GateUpDone, blockIdx_), 1);
+        }
+    } else {
         CrossRankSyncInWorldSize();
     }
-    int64_t oriOverflowMode = GetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>();
     // Publish one BF16 row per source token and the route-to-token lookup.
     {
         MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_INIT_ROUTING);
@@ -775,9 +796,37 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
             savePipe.Destroy();
         }
     }
-    SyncAll<false>();
+    if (shared.w1) {
+        auto* ready = SharedFlag(Bf16SharedForwardFlag::RouteReady);
+        if constexpr (g_coreType == AscendC::AIV) {
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            if (aivCoreIdx_ == 0) WriteGmByPassDCache(ready, 1);
+        } else {
+            // Dispatch may start while other cores still finish shared Gate/Up.
+            WaitUntilGmFlagAtLeast(ready, 1);
+        }
+    } else {
+        SyncAll<false>();
+    }
     ProcessWave<SaveMode, TransW>(firstPipe);
     FinishForward(oriOverflowMode);
+}
+
+template <typename TopkWeightT>
+__aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::TrySharedActivation()
+{
+    if (sharedActivationDone_) return false;
+    auto* ready = SharedFlag(Bf16SharedForwardFlag::GateUpDone);
+    while (sharedProjectionReady_ < blockNum_) {
+        if (!ReadGmByPassDCache(ready + sharedProjectionReady_ * INT_CACHELINE)) return false;
+        ++sharedProjectionReady_;
+    }
+    // Shared work reuses the routed activation buffers between completed tiles.
+    if (sharedActivation_.RunTile()) return true;
+    WriteGmByPassDCache(SharedFlag(Bf16SharedForwardFlag::ActivationDone, blockIdx_), 1);
+    sharedActivationDone_ = true;
+    return false;
 }
 
 template <typename TopkWeightT>
@@ -954,10 +1003,15 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Gmm1Wave(
     auto cursor = range.begin;
     uint32_t groups = waveGroups_;
     WaveSlice slice{};
+    __gm__ int32_t* submitted = nullptr;
+    if (params_.tilingData->shared.w1 &&
+        !ReadGmByPassDCache(SharedFlag(Bf16SharedForwardFlag::ActivationDone, blockIdx_))) {
+        submitted = SharedFlag(Bf16SharedForwardFlag::RoutedTileSubmitted, blockIdx_);
+    }
     while (Next(cursor, groups, expertPerRank_, maxOutputSize_, counts, slice)) {
         auto* ready = waveDispatchReady_ + ReadySlot(slice.packed - slice.row, slice.expert, slice.row);
         matmul.GateUp(params_, slice, SliceOutput(scratch_.Row(range.begin.wave, range.begin.packed, slice.packed)),
-                      ready, startBlock, sequence);
+                      ready, startBlock, sequence, submitted);
     }
 }
 
@@ -983,6 +1037,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRan
         ForEachGateUpTile<WaveBlockScheduler>(
             slice.rows, f, k_, blockIdx_, blockNum_, startBlock,
             [&](uint32_t m, uint32_t n, const auto& shape) __aicore__ {
+                if (sharedActivation_.shared && !sharedActivationDone_) {
+                    auto* submitted = SharedFlag(Bf16SharedForwardFlag::RoutedTileSubmitted, blockIdx_);
+                    while (ReadGmByPassDCache(submitted) <= static_cast<int32_t>(sequence) && TrySharedActivation()) {
+                    }
+                }
                 {
                     MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIV_SWIGLU_WAIT, slice.expert,
                                                        slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_, f);
@@ -1263,6 +1322,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
             GateUpCompletion::InitConsumer();
+            if (params_.tilingData->shared.w1) {
+                sharedActivation_ = {&params_.tilingData->shared, timer_, blockIdx_};
+            }
             Epilogue epilogue;
             if constexpr (SaveMode != MegaMoeBF16Impl::kSaveNone) {
                 const uint32_t entries = worldSize_ * expertPerRank_;
@@ -1288,6 +1350,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // All Hp tiles live in GM. GMM2 can now take ownership of the Dispatch slots.
                 SyncFunc<HardEvent::MTE3_S>();
                 AtomicAdd(stagedInputDone_, int32_t(1));
+            }
+            if (sharedActivation_.shared && !sharedActivationDone_) {
+                WaitForAllCoreFlags(reinterpret_cast<GM_ADDR>(SharedFlag(Bf16SharedForwardFlag::GateUpDone)), blockNum_);
+                sharedProjectionReady_ = blockNum_;
+                while (TrySharedActivation()) {
+                }
             }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {
@@ -1392,6 +1460,17 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t or
         // reader has drained. A faster rank may enqueue the next invocation as
         // soon as it leaves this barrier without racing a slower peer.
         CrossRankSyncInWorldSize();
+    }
+    if constexpr (g_coreType == AscendC::AIC) {
+        const auto& shared = params_.tilingData->shared;
+        if (shared.w1) {
+            WaitForAllCoreFlags(reinterpret_cast<GM_ADDR>(SharedFlag(Bf16SharedForwardFlag::ActivationDone)), blockNum_);
+            MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
+            Catlass::Arch::Resource<MegaMoeSharedBF16::Arch> resource;
+            MegaMoeSharedBF16::Matmul<MegaMoeSharedBF16::Row, MegaMoeSharedBF16::Col, false, true>(
+                resource, shared.activation, shared.w2, shared.output, shared.m, shared.h, shared.f,
+                SharedFlag(Bf16SharedForwardFlag::Count));
+        }
     }
     SetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>(oriOverflowMode);
 }

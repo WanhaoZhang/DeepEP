@@ -160,7 +160,8 @@ public:
     __aicore__ inline WaveMatmul() : blockMmad(resource) {}
 
     __aicore__ inline void GateUp(const MegaMoeImpl::Bf16Params& params, const MegaMoeBF16Impl::Wave::Slice& slice,
-                                  GM_ADDR x, __gm__ int32_t* dispatchReady, uint32_t& startBlock, uint32_t& sequence)
+                                  GM_ADDR x, __gm__ int32_t* dispatchReady, uint32_t& startBlock, uint32_t& sequence,
+                                  __gm__ int32_t* submitted = nullptr)
     {
         using namespace MegaMoeBF16Impl::Wave;
         const uint32_t h = params.tilingData->k, f = params.tilingData->n / 2U;
@@ -205,6 +206,7 @@ public:
                 WaveGateUpOutput<decltype(tileGate)> output(tileGate, tileUp);
                 blockMmad(tileA, pairedWeight, output, Catlass::GemmCoord{shape.m(), 2U * shape.n(), shape.k()});
                 GateUpCompletion::Publish(sequence++);
+                if (submitted) AscendC::WriteGmByPassDCache(submitted, static_cast<int32_t>(sequence));
             });
     }
 

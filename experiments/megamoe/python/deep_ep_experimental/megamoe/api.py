@@ -34,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 11:
+    if getattr(extension, "api_protocol", None) != 12:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -74,6 +74,18 @@ def _pair(value, name):
     if not isinstance(value, tuple) or len(value) != 2:
         raise TypeError(f"{name} must be (quantized_data, E8M0_scales)")
     return value
+
+
+def _routed_weight_layout(w1, w2, dimensions=None):
+    if getattr(w1, "ndim", 0) == getattr(w2, "ndim", 0) == 3:
+        for legacy in (False, True):
+            e, n, h = (w1.shape[0], w1.shape[2], w1.shape[1]) if legacy else w1.shape
+            if n % 2 or (dimensions is not None and (e, h, n // 2) != dimensions):
+                continue
+            expected_w2 = (e, n // 2, h) if legacy else (e, h, n // 2)
+            if tuple(w2.shape) == expected_w2:
+                return legacy, (e, h, n // 2)
+    raise ValueError("Routed weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
 
 
 def _check_fp4_weight_format(weight, name):
@@ -887,6 +899,13 @@ def transform_weights_for_mega_moe(
         raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     raw_weights = (_pair(l1_weights, "l1_weights")[0], _pair(l2_weights, "l2_weights")[0])
+    fp8_legacy = False
+    if not shared and all(w.ndim == 3 and w.dtype == torch.float8_e4m3fn for w in raw_weights):
+        # This helper also accepts projection pairs prepared independently.
+        # Only select the alternate K axis when the full routed shapes identify it.
+        w1, w2 = raw_weights
+        e, h, n = w1.shape
+        fp8_legacy = n % 2 == 0 and tuple(w2.shape) == (e, n // 2, h)
     tile_supported = all(w.ndim == 3 and w.shape[1] % 256 == 0 for w in raw_weights)
     tiled = not shared and layout != "legacy" and tile_supported
     if layout == "tiled" and not tiled:
@@ -906,11 +925,15 @@ def transform_weights_for_mega_moe(
             weight = weight.view(torch.uint8)
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise TypeError("Weights must be packed FP4 int8/uint8 or FP8 E4M3")
-        k = weight.shape[-1] * (2 if weight.dtype == torch.uint8 else 1)
-        expected = (*weight.shape[:2], k // 64, 2)
+        if fp8_legacy:
+            experts, k, n = weight.shape
+        else:
+            experts, n, width = weight.shape
+            k = width * (2 if weight.dtype == torch.uint8 else 1)
+        expected = (experts, n, k // 64, 2)
         if k % 64:
             raise ValueError(f"{name}: K must be divisible by 64")
-        if scale.dtype == torch.int32 and tuple(scale.shape) == (*weight.shape[:2], k // 128) and k % 128 == 0:
+        if scale.dtype == torch.int32 and tuple(scale.shape) == (experts, n, k // 128) and k % 128 == 0:
             scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
         if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
@@ -1068,13 +1091,17 @@ def _run(
     if data.device != b._device:
         raise ValueError("x must be on the buffer's creating device")
     expected = (b.num_experts // b.group.size(), b.intermediate_hidden * 2)
-    if tuple(w1.shape[:2]) != expected or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
+    if tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
     if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
         raise ValueError("Shared expert count does not match the buffer configuration")
     expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
+    if b.mma_type == "fp8xfp8":
+        _routed_weight_layout(w1, w2, (expected[0], b.hidden, b.intermediate_hidden))
+    elif tuple(w1.shape[:2]) != expected:
+        raise ValueError("Weight/routing shapes do not match the buffer configuration")
     prepared_inputs = ()
     tiled = False
     if w1.dtype == torch.uint8:
@@ -1186,6 +1213,7 @@ def prepare_w8a8_weights(
     Pass the result as prepared_weights for calls using this parameter version.
     Storage contains quantized values and scales only. The positional weight
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
+    Accepts both canonical and Megatron routed weights.
     """
     from ._w8a8 import prepare_weights
 
@@ -1219,6 +1247,8 @@ def fp8_fp4_mega_moe(
     weights (32x32 block quantization by default). A caller with prepared_weights may use FP32 or BF16 gradient
     destinations. Training applies route weights before GMM2 and records
     autograd history on y.
+    W8A8 routed weights use either [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H].
+    Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
     """
     if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")

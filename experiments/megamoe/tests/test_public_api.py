@@ -97,6 +97,36 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_fp8_inference_passes_both_weight_layouts_without_a_copy(backend, legacy):
+    def pair(n, k):
+        shape = (2, k, n) if legacy else (2, n, k)
+        return (
+            Tensor(np.zeros(shape), "float8_e4m3fn"),
+            Tensor(np.full((2, n, k // 64, 2), 127), "float8_e8m0fnu"),
+        )
+
+    w1, w2 = pair(512, 1024), pair(1024, 256)
+    p1, p2 = api.transform_weights_for_mega_moe(w1, w2)
+    group = backend.buffer.group
+    buf = api.SymmBuffer(group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8")
+    try:
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        buf._plan = None
+        buf.prepare(17)
+        native_forward = Mock(return_value=(y, Tensor([2, 3], "int32")))
+        buf._plan.forward = native_forward
+        api.fp8_fp4_mega_moe(y, p1, p2, buf)
+        passed = native_forward.call_args.args
+        assert passed[4] is w1[0] and passed[5] is w2[0]
+        assert passed[6] is p1[1] and passed[7] is p2[1]
+        mixed = Tensor(w2[0].data.swapaxes(-1, -2).copy(), "float8_e4m3fn")
+        with pytest.raises(ValueError, match="Routed weights must use"):
+            api.fp8_fp4_mega_moe(y, p1, (mixed, w2[1]), buf)
+    finally:
+        buf.destroy()
+
+
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
     from deep_ep._store import StoreGroup
 

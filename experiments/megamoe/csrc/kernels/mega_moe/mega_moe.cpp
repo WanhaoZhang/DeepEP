@@ -52,7 +52,6 @@ __schedmode__(1) __global__
                 workspace, &tiling, nullptr, timer);
         op.Process();
     } else {
-        if (shared.w1 && !shared.mxW2.data) MegaMoeSharedBF16::Forward(shared, nullptr);
         MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3,
                                      MegaMoeImpl::COMBINE_NO_QUANT, false, false>
             op;
@@ -60,7 +59,7 @@ __schedmode__(1) __global__
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);
         op.BindForwardStaging(staging);
-        op.ProcessWithSharedMX(shared);
+        op.ProcessWithSharedExpert(shared);
     }
 #endif
 }
@@ -118,7 +117,6 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
-    if (shared.w1 && !shared.mxW2.data) MegaMoeSharedBF16::Forward(shared, timer.Enabled() ? &timer : nullptr);
     MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, 4, MegaMoeImpl::COMBINE_NO_QUANT, true,
                                  false>
         op;
@@ -127,7 +125,7 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_w8a8_training_forward(
     op.BindReplica(replica);
     op.BindTrainingState(dispatch, scales, routes, gateUp, staging);
     op.SetTrainingTimer(timer.Enabled() ? &timer : nullptr);
-    op.ProcessWithSharedMX(shared);
+    op.ProcessWithSharedExpert(shared);
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
 #endif
@@ -165,7 +163,6 @@ __mix__(1, 2) __global__ __aicore__
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
-    if (tilingData.shared.w1) MegaMoeSharedBF16::Forward(tilingData.shared, &timer);
     MegaMoeImpl::MegaMoeBF16Forward<TopkWeightT> op;
     op.Init(context, x, topkIds, topkWeights, weight1, weight2, nullptr, nullptr, nullptr, nullptr, yOut,
             expertTokenNumsOut, nullptr, nullptr, nullptr, trainingSavedStateGM, &tilingData,
@@ -173,7 +170,6 @@ __mix__(1, 2) __global__ __aicore__
     op.InitForwardWorkspace(forwardTransientWorkspaceGM);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     op.Process();
-    if (tilingData.shared.w1) MegaMoeSharedBF16::AddToRouted(tilingData.shared, yOut, &timer);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

@@ -396,7 +396,7 @@ __aicore__ inline void FusedTrain::RunSharedGradient()
     PipeBarrier<PIPE_ALL>();
     const uint32_t job = sharedGradientJob_;
     // After each dW1, skip its paired dX projection if the row stream did it.
-    sharedGradientJob_ += StreamSharedDx() && job % 2 ? 2 : 1;
+    sharedGradientJob_ += job % 2 ? 2 : 1;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_MX_GRAD, 0, job, 1);
     MegaMoeSharedBF16::BackwardMxProjection(a.shared, *cubeGemm, job);
     if (sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs)
@@ -513,8 +513,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const bool primeExpert = sub && replayPerExpert && !a.dispatchBf16 &&
-                             (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
+    const bool primeExpert =
+        sub && replayPerExpert && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
 #endif
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
@@ -535,8 +535,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         const auto finishWindow = [&]() __aicore__ {
             {
                 MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, window.first,
-                                                      window.end - window.first, UINT32_MAX, 256, 256, 0, 0, 0x2051,
-                                                      window.source);
+                                                     window.end - window.first, UINT32_MAX, 256, 256, 0, 0, 0x2051,
+                                                     window.source);
                 aclshmemx_udma_qp_quiet(window.source, worker);
             }
             window.pending = false;
@@ -554,7 +554,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         const auto consume = [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t columns) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending && ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                    FlagAddress(DB_SEQUENCE, e, worker))) < static_cast<int32_t>(sequence + 1))
+                                      FlagAddress(DB_SEQUENCE, e, worker))) < static_cast<int32_t>(sequence + 1))
                 finishWindow();
 #endif
             WaitFlagValue(DB_SEQUENCE, e, worker, ++sequence);
@@ -601,7 +601,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         } else {
             if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
-                if (window.pending) finishWindow(); // No gradient tile on this lane.
+                if (window.pending) finishWindow();  // No gradient tile on this lane.
 #endif
                 if (m && (!early || window.more)) {
                     MegaMoeTrainTimerPassiveScope replay(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m,
@@ -665,8 +665,9 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                                 Catlass::MatrixCoord{256U, 256U});
             if (dw1Job_ < scheduler.GetCoreLoops()) {
                 if (DzStripes()) {
-                    const uint32_t stripe = WeightBlockCoord(
-                        Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() % DzStripes();
+                    const uint32_t stripe =
+                        WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() %
+                        DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
                 } else {
@@ -769,15 +770,16 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     for (uint32_t job = first; job < jobs; job += GetBlockNum()) RunGradientJob(params, job, e, 1);
                 } else if (partial) {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-                    cubeGemm->RunWeightRange(params, dw2Job_);
+                    cubeGemm->RunWeightRange(params, dw2Job_, a.transposeWeightGrad);
 #else
-                    for (uint32_t job = dw2Job_; job < jobs; job += GetBlockNum()) cubeGemm->Run(params, job);
+                    for (uint32_t job = dw2Job_; job < jobs; job += GetBlockNum())
+                        cubeGemm->RunWeight(params, a.transposeWeightGrad, job);
 #endif
                 } else {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
-                    cubeGemm->RunWeightRange(params, GetBlockIdx());
+                    cubeGemm->RunWeightRange(params, GetBlockIdx(), a.transposeWeightGrad);
 #else
-                    cubeGemm->Run(params);
+                    cubeGemm->RunWeight(params, a.transposeWeightGrad);
 #endif
                 }
                 SetFlag<HardEvent::FIX_S>(7);
@@ -831,7 +833,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
 #if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
         if (!a.balanceMap && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 && a.ffn == 2560 && a.experts == 8) {
-            cubeGemm->RunWeightRange(params, dw1Job_);
+            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad);
             dw1Job_ = scheduler.GetCoreLoops();
         } else
 #endif
@@ -845,11 +847,32 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
     PublishFlag(DW_DONE, 0, GetBlockIdx(), 1);
 }
 
-// Aligned feature-scale rows allow independently quantized contiguous fragments.
-__aicore__ inline bool FusedTrain::StreamSharedDx() const
+__aicore__ inline void FusedTrain::ComputeSharedDhp()
 {
     const auto& s = a.shared;
-    return s.mxDy.data && !s.recompute && a.saveMode == kSaveMxFp8 && s.f % 256 == 0;
+    MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
+    if (s.recompute) MegaMoeSharedBF16::Projections(s, *cubeResource_);
+    auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
+    if (!s.mxDy.data) {
+        MegaMoeSharedBF16::Matmul<Row, Row, true, true>(*cubeResource_, s.dy, s.w2, s.dh, s.m, s.f, s.h, ready);
+        return;
+    }
+
+    KernelGemm gemm(*cubeResource_);
+    const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
+                                   Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
+    const uint32_t cols = (s.f + 255) / 256;
+    const uint32_t total = ((s.m + 255) / 256) * cols;
+    for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
+        const uint32_t row = job / cols;
+        const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
+        MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
+                                            rows, job % cols, 256, 256, 0, 0, 0x4120);
+        gemm.Run(params, job, row, job % cols);
+        SyncFunc<HardEvent::FIX_S>();
+        AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+    }
+    PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
@@ -859,73 +882,55 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
     if (s.quantizeBackwardTokens) {
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_TOKEN_QUANT, 0, 0, s.m);
         // The shared dHp uses H-axis dY, so this work can run while the
-        // Cubes compute dHp. the final SHARED_VECTOR value publishes the token operands.
+        // Cubes compute dHp. The final SHARED_VECTOR value publishes the token operands.
         TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
         PipeBarrier<PIPE_ALL>();
         TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
         PipeBarrier<PIPE_ALL>();
     }
-    const bool grouped = s.mxDy.data && !s.recompute && a.saveMode == kSaveMxFp8 && s.f % 32 == 0;
+    const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+    const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.f + 255) / 256;
+    auto* dhp = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
+    auto* dz = dhp + groups * MegaMoeImpl::INT_CACHELINE;
+    const uint64_t size = uint64_t(s.m) * s.f;
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
-    if (grouped) {
-        const uint32_t cols = (s.f + 255) / 256;
-        const uint32_t groups = (s.m + 255) / 256;
-        for (uint32_t row = 0; row < groups; ++row) {
-            const uint32_t first = row * cols;
-            for (uint32_t n = 0; n < cols && n < workers; ++n)
-                WaitFlagValue(SHARED_CUBE, 0, (first + n) % workers, row + 1);
-            const uint64_t begin = uint64_t(row) * 256 * s.f;
-            const uint64_t end = begin + uint64_t(256) * s.f;
-            if (!StreamSharedDx()) {
-                MegaMoeSharedBF16::Activation<true>(s, worker + begin / 1024, workers, end);
-                continue;
+    for (uint32_t group = 0; group < groups; ++group) {
+        MegaMoeImpl::WaitUntilGmFlagAtLeast(dhp + group * MegaMoeImpl::INT_CACHELINE, columns);
+        const uint64_t begin = uint64_t(group) * groupRows * s.f;
+        const uint64_t end = begin + uint64_t(groupRows) * s.f;
+        const uint64_t groupEnd = end < size ? end : size;
+        const uint32_t blocks = (groupEnd - begin + 1023) / 1024;
+        const uint64_t ownBegin = begin + uint64_t(blocks * worker / workers) * 1024;
+        const uint64_t roundedEnd = begin + uint64_t(blocks * (worker + 1) / workers) * 1024;
+        const uint64_t ownEnd = roundedEnd < groupEnd ? roundedEnd : groupEnd;
+        if (ownBegin < ownEnd) {
+            const uint32_t rows = (groupEnd - begin) / s.f;
+            {
+                MegaMoeTrainTimerPassiveScope activation(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, 0,
+                                                         group * groupRows, rows, UINT32_MAX, groupRows, 256, 0, 0, 0x4100);
+                MegaMoeSharedBF16::Activation<true>(s, ownBegin / 1024, 1, ownEnd);
             }
-            // An AIV owns the same contiguous fragment for activation and H quantization.
-            // It need not wait for other lanes to finish the group's BF16 stores.
-            const uint64_t size = uint64_t(s.m) * s.f;
-            const uint64_t groupEnd = end < size ? end : size;
-            const uint32_t blocks = (groupEnd - begin + 1023) / 1024;
-            const uint64_t ownBegin = begin + uint64_t(blocks * worker / workers) * 1024;
-            const uint64_t roundedEnd = begin + uint64_t(blocks * (worker + 1) / workers) * 1024;
-            const uint64_t ownEnd = roundedEnd < groupEnd ? roundedEnd : groupEnd;
-            if (ownBegin < ownEnd) {
-                const uint32_t rows = (groupEnd - begin) / s.f;
-                {
-                    MegaMoeTrainTimerPassiveScope activation(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD,
-                        0, row * 256, rows, UINT32_MAX, 256, 256, 0, 0, 0x4100);
-                    MegaMoeSharedBF16::Activation<true>(s, ownBegin / 1024, 1, ownEnd);
-                }
-                MegaMoeTrainTimerPassiveScope feature(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD,
-                    0, row * 256, rows, UINT32_MAX, 256, 256, 0, 0, 0x4101);
+            if (s.mxDy.data) {
+                MegaMoeTrainTimerPassiveScope feature(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, 0,
+                                                      group * groupRows, rows, UINT32_MAX, groupRows, 256, 0, 0, 0x4101);
                 for (uint32_t side = 0; side < 2; ++side) {
                     const uint64_t offset = side * size + ownBegin;
                     MegaMoeSharedBF16::QuantizeFeatures(s.dz + offset * 2,
                         MegaMoeSharedBF16::Offset(s.mxDz, offset), 1, ownEnd - ownBegin, 0, 1);
                 }
             }
-            PublishFlag(SHARED_VECTOR, 0, worker, row + 1);
         }
-    } else {
-        WaitWorkers(SHARED_CUBE, 0, workers);
-        MegaMoeSharedBF16::Activation<true>(s, worker, workers);
+        SyncFunc<HardEvent::MTE3_S>();
+        AscendC::AtomicAdd(dz + group * MegaMoeImpl::INT_CACHELINE, 1);
     }
     if (s.mxDy.data) {
-        if (StreamSharedDx()) {
-            // Token-oriented inputs can cross producer boundaries. All BF16 activation and dZ
-            // stores are retired at this point; the Cube consumes ready feature rows independently.
-            const uint32_t groups = (s.m + 255) / 256;
-            for (uint32_t lane = 0; lane < workers; ++lane) WaitFlagValue(SHARED_VECTOR, 0, lane, groups);
-        } else {
-            PublishFlag(SHARED_VECTOR, 0, worker, 1);
-            WaitWorkers(SHARED_VECTOR, 0, workers);
-            MegaMoeSharedBF16::QuantizeFeatures(s.dz, s.mxDz, 2 * s.m, s.f, worker, workers);
-        }
-        TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0,
-                       0);
+        // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
+        MegaMoeImpl::WaitUntilGmFlagAtLeast(dz + (groups - 1) * MegaMoeImpl::INT_CACHELINE, workers);
+        TokenQuantRows(s.activation, s.mxActivationToken.data, s.mxActivationToken.scale, s.f, worker, workers, s.m, 0, 0);
         const uint32_t pad = (s.m + 63) / 64 * 64;
         for (uint32_t i = 0; i < 2; ++i) {
             auto dst = MegaMoeSharedBF16::Offset(s.mxDzToken, uint64_t(i) * s.f * pad);
-            TokenQuantRows(s.dz + uint64_t(i) * s.m * s.f * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0);
+            TokenQuantRows(s.dz + uint64_t(i) * size * 2, dst.data, dst.scale, s.f, worker, workers, s.m, 0, 0);
         }
     }
     PublishFlag(SHARED_VECTOR, 0, worker, kSharedComplete);
@@ -935,9 +940,11 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients()
 {
     const auto& s = a.shared;
     const uint32_t workers = GetBlockNum(), core = GetBlockIdx();
-    const uint32_t groups = (s.m + 255) / 256, columns = (s.h + 255) / 256;
+    const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+    const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.h + 255) / 256;
+    auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags) + groups * MegaMoeImpl::INT_CACHELINE;
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
-    {
+    if (s.mxDy.data) {
         KernelGemm gemm(*cubeResource_);
         for (uint32_t side = 0; side < 2; ++side) {
             const auto dz = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(side) * s.m * s.f);
@@ -947,21 +954,27 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients()
             for (uint32_t row = 0; row < groups; ++row) {
                 const uint32_t first = (core + workers - uint64_t(row) * columns % workers) % workers;
                 if (first >= columns) continue;
-                for (uint32_t lane = 0; lane < workers; ++lane) WaitFlagValue(SHARED_VECTOR, 0, lane, row + 1);
+                MegaMoeImpl::WaitUntilGmFlagAtLeast(ready + row * MegaMoeImpl::INT_CACHELINE, workers);
                 const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
-                MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX,
-                    0, row * 256, rows, first, 256, 256, 0, 0, 0x4110 + side);
+                MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, first,
+                                                    256, 256, 0, 0, 0x4110 + side);
                 for (uint32_t col = first; col < columns; col += workers)
                     gemm.Run(params, row * columns + col, row, col);
                 if (timer_) SyncFunc<HardEvent::FIX_S>();
             }
         }
         PipeBarrier<PIPE_ALL>();
+    } else {
+        for (uint32_t side = 0; side < 2; ++side) {
+            MegaMoeSharedBF16::Matmul<Row, Row, true, false, true>(
+                *cubeResource_, s.dz + uint64_t(side) * s.m * s.f * 2,
+                s.w1 + uint64_t(side) * s.f * s.h * 2, side ? s.dxUp : s.dxGate, s.m, s.h, s.f, ready, workers);
+        }
     }
     // Physical MTE uses the routed dHp waits to execute the three full-K shared dW projections.
     if (borrowShared_) return;
     for (uint32_t lane = 0; lane < workers; ++lane) WaitFlagValue(SHARED_VECTOR, 0, lane, kSharedComplete);
-    // The original full-K dW2, gate dW1 and up dW1 still reduce the entire padded token axis.
+    // Weight gradients still reduce the complete token axis.
     MegaMoeSharedBF16::BackwardGradients<true>(s, *cubeResource_, nullptr);
 }
 
@@ -983,11 +996,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
     }
     const bool shared = a.shared.w1 != 0;
-    // Routed dHp consumes dY; it can run during shared activation preparation
-    // with either source replay or an already prepared expert-side X.
-    const bool overlapRoutedDhp =
-        shared && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && (a.replaySourceX || !a.replayRows);
-    if (a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma() &&
+    const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+    if (a.balanceMap && replayByExpert && a.shared.mxDy.data && !UsesBackwardUdma() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
     if constexpr (g_coreType == AIV) {
@@ -1002,14 +1012,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
             PublishDy();
         }
-        const bool splitSourceFence = overlapRoutedDhp && a.replaySourceX && StreamSharedDx();
-        if (splitSourceFence) {
+        if (replayByExpert) {
             SourceFenceForSharedReplay();
         } else {
             RankFence(0);
         }
         const bool splitReplicaWeights =
-            a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
+            a.balanceMap && replayByExpert && !UsesBackwardUdma();
         const auto pullWeights = [&](uint32_t matrix) __aicore__ {
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
@@ -1022,32 +1031,32 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
-        if (overlapRoutedDhp && VCore() % 2) DispatchTiles();
+        if (shared && VCore() % 2) DispatchTiles();
         if (VCore() % 2) {
-            if (!overlapRoutedDhp &&
+            if (!replayByExpert &&
                 (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
                 PrepareRawRows(worker, GetBlockNum());
             }
-            if (shared && !overlapRoutedDhp) PublishFlag(REPLAY_READY, 0, worker, 1);
+            if (shared && !replayByExpert) PublishFlag(REPLAY_READY, 0, worker, 1);
         } else if (shared) {
             PrepareSharedGradientInputs();
             if (splitReplicaWeights) {
-                if (splitSourceFence) WaitWorkers(SOURCE_PEERS_READY, 0, GetBlockNum());
+                WaitWorkers(SOURCE_PEERS_READY, 0, GetBlockNum());
                 pullWeights(0);
             }
         }
         if (!shared && !startFromSavedX) VectorPublish();
-        if (!overlapRoutedDhp && VCore() % 2) DispatchTiles();
-        if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp)
+        if (!shared && VCore() % 2) DispatchTiles();
+        if (shared && (a.replayRows || a.replaySourceX) && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
-        ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp && a.replaySourceX);
+        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
         const bool ownerLane = splitOwner && !OwnsDxCombine();
         // In the fused MTE path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. Assign dP to the dX lane on owner ranks so
         // its sister can continuously service newly published gradient tiles.
-        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
+        const bool earlyOwner = splitOwner && replayByExpert && !UsesBackwardUdma();
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.
@@ -1102,51 +1111,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         VectorPublish();
     } else {
         if (shared) {
-            {
-                MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS);
-                const auto& s = a.shared;
-                if (s.mxDy.data && !s.recompute && a.saveMode == kSaveMxFp8 && s.f % 32 == 0) {
-                    KernelGemm gemm(*cubeResource_);
-                    const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
-                                                   Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
-                    const uint32_t cols = (s.f + 255) / 256;
-                    const uint32_t total = ((s.m + 255) / 256) * cols;
-                    for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
-                        const uint32_t row = job / cols;
-                        const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
-                        MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
-                                                            rows, job % cols, 256, 256, 0, 0, 0x4120);
-                        gemm.Run(params, job, row, job % cols);
-                        if ((job + GetBlockNum()) / cols != row) {
-                            PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), row + 1);
-                        } else if (timer_) {
-                            SyncFunc<HardEvent::FIX_S>();
-                        }
-                    }
-                } else {
-                    MegaMoeSharedBF16::BackwardInputs(s, *cubeResource_);
-                    PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 1);
-                }
-            }
-            borrowShared_ = overlapRoutedDhp && a.balanceMap && a.replaySourceX && !UsesBackwardUdma();
-            if (StreamSharedDx()) {
-                ComputeStreamedSharedGradients();
-            } else if (!borrowShared_) {
-                for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, kSharedComplete);
-                MegaMoeSharedBF16::BackwardGradients(a.shared, *cubeResource_, timer_);
-            }
+            ComputeSharedDhp();
+            borrowShared_ = replayByExpert && a.shared.mxDy.data && a.balanceMap && !UsesBackwardUdma();
+            ComputeStreamedSharedGradients();
             if (!borrowShared_) PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), kSharedComplete);
-            if (overlapRoutedDhp) {
-                KernelGemm routedGemm(*cubeResource_);
-                cubeGemm = &routedGemm;
-                ComputeDBTiles();
-                if (borrowShared_) {
-                    for (uint32_t i = sharedProducersReady_; i < GetBlockNum(); ++i)
-                        WaitFlagValue(SHARED_VECTOR, 0, i, kSharedComplete);
-                    while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
-                }
-                cubeGemm = nullptr;
-            }
         }
         KernelGemm routedGemm(*cubeResource_);
         cubeGemm = &routedGemm;
@@ -1163,7 +1131,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         dw1Job_ = GetBlockIdx();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
-        if (!overlapRoutedDhp) ComputeDBTiles();
+        ComputeDBTiles();
+        if (borrowShared_) {
+            for (uint32_t i = sharedProducersReady_; i < GetBlockNum(); ++i)
+                WaitFlagValue(SHARED_VECTOR, 0, i, kSharedComplete);
+            while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
+        }
         ComputeEarlyDw2();
         ComputeWgrad();
         CubeWait();

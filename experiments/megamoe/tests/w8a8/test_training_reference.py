@@ -149,7 +149,11 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
 @pytest.mark.parametrize("save_shared", [True, False])
 @pytest.mark.parametrize("framework_backward", [True, False])
 @pytest.mark.parametrize("use_prepared", [False, True])
-def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_shared, framework_backward, use_prepared):
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("physical", [False, True])
+def test_autograd_shared_save_and_native_replay(
+    monkeypatch, route_mode, save_shared, framework_backward, use_prepared, legacy, physical
+):
     """The backward plan receives source X, forward routes and the matching shared state."""
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     m = 3
@@ -162,10 +166,20 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         torch.ones(shape, dtype=x.dtype, requires_grad=True)
         for shape in ((1, 2 * f, h), (1, h, f), (1, 2 * f, h), (1, h, f))
     )
+    canonical = (w1, w2)
+    if legacy:
+        w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
+    mapping = torch.zeros((8, 2), dtype=torch.int32)
+    placement = SimpleNamespace(uses_physical=True, mapping=mapping) if physical else None
+    replica = torch.zeros(1, dtype=torch.int64)
+    rank_plan = importlib.import_module("deep_ep_experimental.megamoe._rank_plan")
+    monkeypatch.setattr(rank_plan, "rank_control", lambda *args: None)
+    monkeypatch.setattr(op, "_execution_weights",
+                        lambda owner, q1, q2, placement, allocations, **kwargs: (q1, q2, (replica,)))
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, placement, prepared):
-        assert placement is None
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, plan, prepared):
+        assert plan is placement
         assert save_z == (route_mode == "mxfp8") and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -197,7 +211,16 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         token_pair,
         dispatch_bf16,
         udma_stages,
+        *balance_args,
+        transpose_weight_grad,
     ):
+        assert transpose_weight_grad == (legacy and not physical)
+        if physical:
+            actual_map, offset, epoch, actual_replica, home_weights = balance_args
+            assert actual_map is mapping and actual_replica is replica and offset == 128 and epoch == 1
+            assert [w.data_ptr() for w in home_weights] == [w.data_ptr() for w in weights[:4]]
+        else:
+            assert not balance_args
         assert not dispatch_bf16
         assert source_replay and not token_pair
         assert scale is None and source.data_ptr() == x.data_ptr()
@@ -219,7 +242,8 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
                 assert (shared[3] == 42).all()
             shared[4].fill_(4)
             shared[5].fill_(5)
-        return dy, torch.ones_like(p), torch.ones_like(w1), torch.ones_like(w2), None
+        grad_weights = canonical if physical else (w1, w2)
+        return dy, torch.ones_like(p), *(torch.ones_like(w).bfloat16() for w in grad_weights), None
 
     monkeypatch.setattr(op, "_launch_forward", launch)
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
@@ -241,6 +265,8 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         save_dispatched_x=False,
         dispatch_bf16=False,
         _udma_stages=0,
+        _gradient_epoch=0,
+        _balance_offset=128,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
         shared_precision="bf16",
@@ -251,14 +277,15 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
     prepared = None
     if use_prepared:
         w1, w2 = (w.detach().float().requires_grad_() for w in (w1, w2))
+
         def snapshot(w):
             forward = w.detach().bfloat16()
             dgrad = forward.transpose(-1, -2).contiguous()
             return op.PreparedW8A8Weight((forward, forward), (dgrad, dgrad), stream, None)
 
-        prepared = tuple(snapshot(w) for w in (w1, w2))
+        prepared = tuple(snapshot(w) for w in canonical)
         monkeypatch.setattr(op, "_block_quant", lambda _: pytest.fail("prepared routed weights were requantized"))
-    y, _ = op.W8A8Function.apply(owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, None, 0, prepared)
+    y, _ = op.W8A8Function.apply(owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, placement, 0, prepared)
     if use_prepared:
         assert not any(t is w1 or t is w2 for t in y.grad_fn.saved_tensors)
         with torch.no_grad():
@@ -266,6 +293,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
             w2.zero_()
     owner.shared_backward = None
     grads = torch.autograd.grad(y, (x, p, w1, w2, sw1, sw2), torch.ones_like(y))
+    assert grads[2].stride() == w1.stride() and grads[3].stride() == w2.stride()
     for grad, expected in zip(grads, (2 if framework_backward else 1, 1, 1, 1, 4, 5), strict=True):
         assert (grad == expected).all()
 
@@ -339,7 +367,8 @@ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype)
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["2d", "1d"])
-def test_prepared_weights_match_independent_transpose(dtype, mode):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
@@ -347,8 +376,9 @@ def test_prepared_weights_match_independent_transpose(dtype, mode):
     from experiments.megamoe.tests.w8a8.block_weights import block_quant
 
     weights = [torch.randn(shape).to(dtype).npu().transpose(-1, -2) for shape in ((3, 64, 256), (3, 128, 64))]
+    inputs = [w.transpose(-1, -2).contiguous() for w in weights] if legacy else weights
     options = {} if mode == "2d" else {"weight_quant": "1d"}
-    for weight, packed in zip(weights, prepare_w8a8_weights(*weights, **options)):
+    for weight, packed in zip(weights, prepare_w8a8_weights(*inputs, **options)):
         for matrix, pair in ((weight, packed.forward_pair), (weight.transpose(-1, -2), packed.dgrad_pair)):
             matrix = matrix.bfloat16().contiguous()
             if mode == "2d":

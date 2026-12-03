@@ -30,7 +30,7 @@ uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t to
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
 void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub);
-void ConfigureSharedMXRouting(MegaMoeTilingData& tiling, uint32_t ub);
+void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub);
 
 struct W8A8ForwardState {
     torch::Tensor counts;
@@ -127,7 +127,7 @@ public:
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
-        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights);
+        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad);
 
 private:
     PlatformInfo platform_;
@@ -210,7 +210,8 @@ private:
     static WeightLayout ResolveWeightLayout(const torch::Tensor& w1, const torch::Tensor& w2, int64_t k);
     void ClearWindowControl() const;
     torch::Tensor AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights, const torch::Tensor& w1,
-                                const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode);
+                                const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode,
+                                int64_t shared_activation_elements = 0);
     MegaMoeBf16TilingData TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                         int64_t max_recv, double limit, const std::string& mode, uint32_t weight_type,
                                         bool trans_w);

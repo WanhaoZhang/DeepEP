@@ -96,7 +96,7 @@ private:
     __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
     {
         if (!a.balanceMap) {
-            cubeGemm->RunWeightTile(params, job);
+            cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad);
             return;
         }
         cubeGemm->Run(params, job);
@@ -157,7 +157,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.w1 && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -230,7 +230,7 @@ private:
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
     __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
-    __aicore__ inline bool StreamSharedDx() const;
+    __aicore__ inline void ComputeSharedDhp();
     __aicore__ inline void ComputeStreamedSharedGradients();
     __aicore__ inline void PrepareSharedGradientInputs();
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);

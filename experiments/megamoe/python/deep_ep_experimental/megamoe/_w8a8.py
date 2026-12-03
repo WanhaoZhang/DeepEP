@@ -10,7 +10,7 @@ from weakref import ref
 import torch
 from torch.autograd.function import once_differentiable
 
-from .api import _extension
+from .api import _extension, _routed_weight_layout
 
 
 def _quantize(value):
@@ -52,7 +52,7 @@ def _weight_directions(source, weight_quant):
 
 
 @torch.no_grad()
-def _prepare_local_weight(weight, stream, weight_quant):
+def _prepare_local_weight(weight, stream, weight_quant, legacy):
     experts, rows, cols = weight.shape
 
     def allocate_pair(n, k):
@@ -61,16 +61,17 @@ def _prepare_local_weight(weight, stream, weight_quant):
         scales = weight.new_empty((experts, n, k // 64, 2), dtype=torch.float8_e8m0fnu)
         return torch.nn.Parameter(values, requires_grad=False), torch.nn.Parameter(scales, requires_grad=False)
 
-    forward = allocate_pair(rows, cols)
-    dgrad = allocate_pair(cols, rows)
+    original = allocate_pair(rows, cols)
+    transposed = allocate_pair(cols, rows)
     weight.record_stream(stream)
     for index in range(experts):
         source = weight[index].to(torch.bfloat16)
-        for dest, (values, scales) in zip((forward, dgrad), _weight_directions(source, weight_quant)):
+        for dest, (values, scales) in zip((original, transposed), _weight_directions(source, weight_quant)):
             dest[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
             dest[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
             del values, scales
         del source
+    forward, dgrad = (transposed, original) if legacy else (original, transposed)
     return PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
 
 
@@ -78,12 +79,16 @@ def prepare_weights(w1, w2, weight_quant):
     if weight_quant not in ("2d", "1d"):
         raise ValueError("weight_quant must be '2d' or '1d'")
     if w1.device != w2.device or any(
-        w.ndim != 3 or not w.shape[0] or w.dtype not in (torch.bfloat16, torch.float32)
-        or any(size == 0 or size % 64 for size in w.shape[-2:]) for w in (w1, w2)
+        w.ndim != 3
+        or not w.shape[0]
+        or w.dtype not in (torch.bfloat16, torch.float32)
+        or any(size == 0 or size % 64 for size in w.shape[-2:])
+        for w in (w1, w2)
     ):
         raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
+    legacy, _ = _routed_weight_layout(w1, w2)
     stream = torch.npu.current_stream(w1.device)
-    return _prepare_local_weight(w1, stream, weight_quant), _prepare_local_weight(w2, stream, weight_quant)
+    return tuple(_prepare_local_weight(w, stream, weight_quant, legacy) for w in (w1, w2))
 
 
 def _shared_operand(value):
@@ -258,6 +263,9 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         for value in (*q1, *q2):
             value.record_stream(caller)
     else:
+        legacy, _ = _routed_weight_layout(w1, w2)
+        if legacy:
+            w1, w2 = w1.transpose(-1, -2), w2.transpose(-1, -2)
         q1, q2 = _block_quant(w1)[:2], _block_quant(w2)[:2]
     execution = getattr(placement, "forward_execution", None)
     home = ()
@@ -384,6 +392,7 @@ class W8A8Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None):
         ctx.placement, ctx.sequence = placement, sequence
+        ctx.legacy_weights, _ = _routed_weight_layout(w1, w2)
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         factory = getattr(owner, "dispatch_rebuilder_factory", None)
         if not owner.save_dispatched_x and factory is not None:
@@ -462,10 +471,11 @@ class W8A8Function(torch.autograd.Function):
         owner = ctx.owner
         capture = ctx.capture
         runtime = owner._runtime
+        placement = ctx.placement
+        physical = placement is not None and placement.uses_physical
         with owner._lock:
             runtime.ensure_alive()
             caller = runtime.use_caller_stream()
-            placement = ctx.placement
             if placement:
                 from ._rank_plan import rank_control
                 rank_control(owner, "W8A8 backward", None, ctx.sequence)
@@ -506,8 +516,9 @@ class W8A8Function(torch.autograd.Function):
             if w1 is not None:
                 w1.record_stream(caller)
                 w2.record_stream(caller)
-                weights = (*_block_quant(w1.transpose(-1, -2))[:2], *_block_quant(w2.transpose(-1, -2))[:2])
-            home_weights = weights if placement and placement.uses_physical else ()
+                dgrad_w1, dgrad_w2 = (w1, w2) if ctx.legacy_weights else (w1.transpose(-1, -2), w2.transpose(-1, -2))
+                weights = (*_block_quant(dgrad_w1)[:2], *_block_quant(dgrad_w2)[:2])
+            home_weights = weights if physical else ()
             q1, q2, replica = _execution_weights(
                 owner, weights[:2], weights[2:], placement, ctx.allocations,
                 direct_home=bool(home_weights), cacheable=w1 is None
@@ -539,7 +550,7 @@ class W8A8Function(torch.autograd.Function):
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
             balance_args = ()
-            if placement and placement.uses_physical:
+            if physical:
                 owner._gradient_epoch += 1
                 balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0], home_weights)
             dx, dp, dw1, dw2, timer = plan.backward(
@@ -561,11 +572,15 @@ class W8A8Function(torch.autograd.Function):
                 ctx.dispatch_bf16,
                 owner._udma_stages,
                 *balance_args,
+                transpose_weight_grad=ctx.legacy_weights and not physical,
             )
             if capture is not None:
                 capture.backward = timer
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
+        if ctx.legacy_weights and physical:
+            # Replica gradients are reduced in the canonical tile layout.
+            dw1, dw2 = dw1.transpose(-1, -2).contiguous(), dw2.transpose(-1, -2).contiguous()
         return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None
 
 
@@ -640,13 +655,15 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             match = validate_inputs(buffer, bs, x, ids, p)
             match(y, (bs, h), (torch.bfloat16,), "y")
             weight_types = (torch.bfloat16,) if prepared is None else (torch.float32, torch.bfloat16)
-            match(w1, (e, 2 * f, h), weight_types, "l1_weights", contiguous=prepared is None)
-            match(w2, (e, h, f), weight_types, "l2_weights", contiguous=prepared is None)
+            legacy, _ = _routed_weight_layout(w1, w2, (e, h, f))
+            shapes = ((e, 2 * f, h), (e, h, f))
+            for weight, (_, n, k), name in zip((w1, w2), shapes, ("l1_weights", "l2_weights")):
+                match(weight, (e, k, n) if legacy else (e, n, k), weight_types, name, contiguous=prepared is None)
             if prepared is not None:
                 if len(prepared) != 2 or not all(isinstance(w, PreparedW8A8Weight) for w in prepared):
                     raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
-                for operand, weight in zip(prepared, (w1, w2)):
-                    if operand.forward_pair[0].shape != weight.shape or operand.forward_pair[0].device != weight.device:
+                for operand, shape in zip(prepared, shapes):
+                    if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                         raise ValueError("Prepared routed weights must match the local layer shape and device")
             shared = validate_shared(buffer, sw1, sw2, match)
             inputs = (x, ids, p, w1, w2, *shared)
@@ -679,7 +696,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 with torch.no_grad(), torch.npu.stream(stream):
                     w1.record_stream(stream)
                     w2.record_stream(stream)
-                    home_planes = (_block_quant(w1)[:2], _block_quant(w2)[:2]) if prepared is None else None
+                    home_planes = None
+                    if prepared is None:
+                        home = (w1.transpose(-1, -2), w2.transpose(-1, -2)) if legacy else (w1, w2)
+                        home_planes = tuple(_block_quant(weight)[:2] for weight in home)
                     shared_planes = None
                     if shared and buffer.shared_forward is None and buffer.shared_precision == "mxfp8":
                         sw1.record_stream(stream)

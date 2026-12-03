@@ -101,19 +101,23 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                     "optional MegaMoE tensors must be on the same NPU");
     }
     const int64_t bs = x.size(0), h = x.size(1), topk = topk_ids.size(1);
-    const int64_t experts = weight1.size(0), hidden = weight1.size(1);
+    const int64_t experts = weight1.size(0), hidden = is_a8w4 ? weight1.size(1) : tiling_.hiddenDim;
     TORCH_CHECK(bs > 0 && h >= 1024 && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
     TORCH_CHECK(topk >= 1 && topk <= 32 && topk_ids.sizes() == topk_weights.sizes() && topk_ids.size(0) == bs,
                 "top-k tensors must have matching [bs, topk] shapes");
     TORCH_CHECK(hidden >= 512 && hidden <= 8192 && hidden % 256 == 0, "invalid weight1 hiddenDim");
-    const int64_t weight1_last = is_a8w4 ? h / 2 : h;
-    const int64_t weight2_last = is_a8w4 ? hidden / 4 : hidden / 2;
-    TORCH_CHECK(weight1.size(2) == weight1_last,
-                is_a8w4 ? "packed A8W4 weight1 shape must be [local_experts, hiddenDim, h/2]"
-                        : "A8W8 weight1 shape must be [local_experts, hiddenDim, h]");
-    TORCH_CHECK(weight2.sizes() == torch::IntArrayRef({experts, h, weight2_last}),
-                is_a8w4 ? "packed A8W4 weight2 shape must be [local_experts, h, hiddenDim/4]"
-                        : "A8W8 weight2 shape must be [local_experts, h, hiddenDim/2]");
+    bool row_major_weight = false;
+    if (is_a8w4) {
+        TORCH_CHECK(weight1.size(2) == h / 2 && weight2.sizes() == torch::IntArrayRef({experts, h, hidden / 4}),
+                    "Expected packed A8W4 weights [E,2F,H/2] and [E,H,F/2]");
+    } else {
+        const bool canonical = weight1.sizes() == torch::IntArrayRef({experts, hidden, h}) &&
+                               weight2.sizes() == torch::IntArrayRef({experts, h, hidden / 2});
+        row_major_weight = weight1.sizes() == torch::IntArrayRef({experts, h, hidden}) &&
+                           weight2.sizes() == torch::IntArrayRef({experts, hidden / 2, h});
+        TORCH_CHECK(canonical || row_major_weight,
+                    "A8W8 weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]");
+    }
     TORCH_CHECK(weight_scales1.sizes() == torch::IntArrayRef({experts, hidden, CeilDiv(h, int64_t{64}), 2}),
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
@@ -201,8 +205,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         SharedBF16Launch local(shared, x, 0, StreamAllocations{}, false, false, platform_.block_dim);
         auto launch_tiling = tiling_;
         launch_tiling.udmaStages = udma_stages;
+        launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        if (local.args.mxW2.data) ConfigureSharedMXRouting(launch_tiling, platform_.ub);
+        if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
@@ -262,8 +267,10 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t dispatchTiles = recompute ? 0 : rowTiles + 2 * experts;
     // Each borrowed dW2 tile may split one dHp wait into two intervals.
     const int64_t dw2Tiles = recompute ? 0 : experts * CeilDiv(CeilDiv(ffn, tile) * CeilDiv(h, tile), int64_t{groups});
-    const int64_t bound =
-        backward ? std::max({coreTiles + dw2Tiles, dw1Tiles, dispatchTiles}) : 2 * activationTiles + sharedTiles;
+    const int64_t sharedBackwardTiles = sharedElements && backward
+        ? 2 * CeilDiv(like.size(0), int64_t{MegaMoeImpl::kBf16SharedDownRows}) : 0;
+    const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles})
+                                   : 2 * activationTiles + sharedTiles;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     // The requested all-flag diagnostic can produce more records than GEMM
     // tasks. Keep the same 256MiB per-phase hard limit below.
@@ -386,9 +393,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     TORCH_CHECK(!shared_gate_up_prepared || (shared.size() == 10 && !tiling.bf16Dispatch),
                 "Prepared Gate/Up requires MXFP8 input, weights and routed dispatch");
     tiling.sharedGateUpPrepared = shared_gate_up_prepared;
-    if (local.args.mxW2.data) ConfigureSharedMXRouting(tiling, platform_.ub);
+    if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
-        const int64_t sharedElements = local.args.mxW2.data ? m * local.args.f : 0;
+        const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }
@@ -455,9 +462,10 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
-    const torch::Tensor timer =
-        captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output)
-                     : torch::Tensor();
+    const int64_t sharedElements = shared.size() == 4 ? shared[3].numel() / 2 : 0;
+    const torch::Tensor timer = captureTimer
+        ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, sharedElements)
+        : torch::Tensor();
     auto context = Context(x);
     CheckTensor(x, 2, "x");
     CheckTensor(topkIds, 2, "topk_ids");
@@ -489,6 +497,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t n = weightLayout.n;
     TORCH_CHECK(shared.empty() || shared.size() == 4, "Expected X, shared W1, W2 and Gate/Up");
     SharedBF16Launch local(shared, x, swigluLimit, allocations_, false);
+    local.AllocateBf16ForwardFlags(x, platform_.aic);
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
                                 weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
 
