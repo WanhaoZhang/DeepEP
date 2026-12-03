@@ -50,6 +50,24 @@ def _grouped_wgrad(input_tokens, grad_output, tokens_per_expert):
     )[0]
 
 
+def run_shared_bf16_reference(x, w1, w2, dy, activate):
+    """Use the same grouped weight-gradient reference for the local shared expert."""
+    gate_weight, up_weight = w1[0].chunk(2)
+    gate = torch.nn.functional.linear(x, gate_weight)
+    up = torch.nn.functional.linear(x, up_weight)
+    hp = activate(gate.float(), up.float()).bfloat16()
+    y = torch.nn.functional.linear(hp, w2[0])
+    dx, dgate, dup = torch.autograd.grad(y, (x, gate, up), dy)
+
+    with torch.no_grad():
+        counts = torch.tensor([x.size(0)], dtype=torch.int64, device=x.device)
+        dw_gate = _grouped_wgrad(dgate, x, counts)
+        dw_up = _grouped_wgrad(dup, x, counts)
+        dw1 = torch.cat((dw_gate, dw_up), dim=-2).reshape_as(w1)
+        dw2 = _grouped_wgrad(dy, hp, counts).reshape_as(w2)
+    return y.detach(), dx, dw1, dw2
+
+
 def _round_to_e4m3fn(value):
     """BigOp saturated E4M3FN arithmetic with ties-to-even rounding."""
     magnitude = value.abs().clamp(max=448.0)

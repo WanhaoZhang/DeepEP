@@ -177,6 +177,7 @@ def main():
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
+    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
@@ -414,8 +415,13 @@ def main():
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
             if shared_weights:
-                sy = local_mlp(local_x, *shared_weights, reference=True)
-                sdx, sdw1, sdw2 = torch.autograd.grad(sy, (local_x, *shared_weights), local_dy)
+                if operator_shared and args.shared_precision == "bf16":
+                    sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
+                        local_x, *shared_weights, local_dy, activate
+                    )
+                else:
+                    sy = local_mlp(local_x, *shared_weights, reference=True)
+                    sdx, sdw1, sdw2 = torch.autograd.grad(sy, (local_x, *shared_weights), local_dy)
                 reference["y"] = (reference["y"].float() + sy.detach().cpu().float()).bfloat16()
                 reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
