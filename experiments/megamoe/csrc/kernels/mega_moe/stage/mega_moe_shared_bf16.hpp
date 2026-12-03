@@ -301,6 +301,7 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
     Matmul<Row, Row, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
+template <bool DxAlreadyComputed = false>
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
                                          MegaMoeTrainTimerDevice* capture)
 {
@@ -312,8 +313,10 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
         for (uint32_t i = 0; i < 2; ++i) {
             uint64_t wf = uint64_t(i) * s.h * s.f;
             MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * 2, s.f, s.h, pad);
-            MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate, s.m,
-                     s.h, s.f);
+            if constexpr (!DxAlreadyComputed) {
+                MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate,
+                         s.m, s.h, s.f);
+            }
         }
         return;
     }

@@ -11,8 +11,8 @@ enum Stage : uint32_t {
     BackwardCombine = 16U
 };
 #ifdef DEEPEP_MEGAMOE_UDMA
-constexpr uint32_t kBF16Default = ForwardCombine | BackwardRedispatch | BackwardDispatch | BackwardCombine;
-constexpr uint32_t kW8A8Default = ForwardCombine | BackwardRedispatch | BackwardCombine;
+constexpr uint32_t kBF16Default = ForwardDispatch | ForwardCombine | BackwardCombine;
+constexpr uint32_t kW8A8Default = ForwardDispatch | BackwardCombine;
 #else
 constexpr uint32_t kBF16Default = 0;
 constexpr uint32_t kW8A8Default = 0;

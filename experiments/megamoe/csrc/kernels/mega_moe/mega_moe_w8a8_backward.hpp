@@ -115,11 +115,12 @@ private:
     }
     __aicore__ inline bool OwnsDxCombine() const
     {
+        // The replay/gradient producer can send completed rows between its tiles.
+        bool useAiv1 = a.shared.w1 && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
-        // The dY GET and dX PUT for a QP must have the same AIV producer.
-        if (a.udmaStages & MegaMoeTransport::BackwardCombine) return VCore() % 2 == 1;
+        useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
-        return VCore() % 2 == 0;
+        return VCore() % 2 == (useAiv1 ? 1U : 0U);
     }
     __aicore__ inline GM_ADDR Addr(uint64_t p) const
     {
@@ -162,6 +163,7 @@ private:
     }
 
     __aicore__ inline void RankFence(uint32_t phase);
+    __aicore__ inline void SourceFenceForSharedReplay();
     __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData = false);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
     __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
@@ -173,11 +175,21 @@ private:
     __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
                                      uint32_t rowBytes,
                                      MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
-    __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert);
+    struct ReplayWindow {
+        uint32_t source = UINT32_MAX;
+        uint32_t first = 0, end = 0, deferredDxChecks = 0;
+        bool pending = false, more = false;
+    };
+    template <bool Prefetch = false>
+    __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote = false,
+                                           uint32_t* sendExpert = nullptr, uint32_t* sendSeq = nullptr,
+                                           ReplayWindow* initial = nullptr);
     template <class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
     __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
+    __aicore__ inline bool StreamSharedDx() const;
+    __aicore__ inline void ComputeStreamedSharedGradients();
     __aicore__ inline void PrepareSharedGradientInputs();
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
@@ -200,7 +212,15 @@ private:
     __aicore__ inline void TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q, uint64_t scale,
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
                                         uint32_t cols);
-    __aicore__ inline void SendDxRows(uint32_t start, uint32_t rows);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // One submitted peer segment per sender. Its GM source outlives the backward drain.
+    int32_t pendingDxPeer_ = -1;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    uint32_t pendingDxExpert_ = 0, pendingDxRow_ = 0, pendingDxRows_ = 0;
+#endif
+    __aicore__ inline void RetireDxPut();
+#endif
+    __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
     __aicore__ inline uint32_t RowFlagCount() const
@@ -369,6 +389,7 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
                              __aicore__ -> uint32_t { return records.GetValue((first + row) * a.mapStride + 1); };
 #ifdef DEEPEP_MEGAMOE_UDMA
         if ((a.udmaStages & stage) && rank != a.rank) {
+            RetireDxPut();
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
             MegaMoeUrma::GetIndexedRows<8, WaitForCompletion>(
                 Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset), end - first, rowBytes, rank,
@@ -410,7 +431,9 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
     }
 }
 
-__aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert)
+template <bool Prefetch>
+__aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote,
+                                                   uint32_t* sendExpert, uint32_t* sendSeq, ReplayWindow* initial)
 {
     constexpr uint32_t batchRows = kReplayBatchRows;
     constexpr uint32_t chunkBytes = 16 * 1024;
@@ -438,9 +461,73 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
     };
     if (expert < a.experts) {
         const uint32_t base = Begin(expert);
-        ForEachExpertPeerRange(expert, worker, workers, [&](uint32_t, uint32_t first, uint32_t end) __aicore__ {
+        ForEachExpertPeerRange(expert, worker, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (wideRemote && !a.dispatchBf16 && source != a.rank &&
+                (a.udmaStages & MegaMoeTransport::BackwardRedispatch)) {
+                if constexpr (Prefetch) {
+                    if (initial->pending) {
+                        initial->more = true;
+                        return;
+                    }
+                } else if (initial && initial->source == source && initial->first == first) {
+                    first = initial->end;
+                }
+                // The owner already established one peer for [first,end). Keep that
+                // peer's data and scale on one QP, with one local completion per window.
+                constexpr uint32_t maxRows = 128;
+                constexpr uint32_t submitRows = 32;
+                const uint32_t mapCapacity = (32 * 1024) / (a.mapStride * sizeof(int32_t));
+                const uint32_t window = mapCapacity < maxRows ? mapCapacity : maxRows;
+                LocalTensor<int32_t> wideRecords{TPosition::VECIN, 32 * 1024, window * a.mapStride};
+                LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, submitRows * 64};
+                auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+                for (uint32_t row = first; row < end; row += window) {
+                    const uint32_t count = end - row < window ? end - row : window;
+                    MegaMoeTrainTimerPassiveScope submit(Prefetch ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH,
+                                                         expert, row, count, UINT32_MAX, 256, 256, 0, 0, 0x2050, source);
+                    const uint64_t begin = uint64_t(base) + row;
+                    SyncFunc<HardEvent::S_MTE2>();
+                    DataCopyPad(wideRecords, maps[begin * a.mapStride],
+                                DataCopyExtParams{1, count * a.mapStride * uint32_t(sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    SyncFunc<HardEvent::MTE2_S>();
+                    const auto sourceToken = [&](uint32_t i) __aicore__ -> uint32_t {
+                        return wideRecords.GetValue(i * a.mapStride + 1);
+                    };
+                    const uint64_t offset = begin * a.hidden;
+                    RetireDxPut();
+                    MegaMoeUrma::GetIndexedRows<submitRows, false>(Addr(a.xq + offset), Peer(a.rank, peer.replayX),
+                        count, a.hidden, source, VCore() / 2, scratch, EVENT_ID3, sourceToken);
+                    MegaMoeUrma::GetIndexedRows<submitRows, !Prefetch>(Addr(a.sx + offset / 32),
+                        Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden), count, a.hidden / 32,
+                        source, VCore() / 2, scratch, EVENT_ID3, sourceToken);
+                    if constexpr (Prefetch) {
+                        initial->source = source;
+                        initial->first = row;
+                        initial->end = row + count;
+                        initial->pending = true;
+                        initial->more = initial->end < end;
+                        if (sendExpert && *sendExpert < expert && OwnsDxCombine())
+                            ++initial->deferredDxChecks;
+                        return;
+                    }
+                    if (sendExpert && *sendExpert < expert && OwnsDxCombine())
+                        SendNextDxRowGroup(*sendExpert, *sendSeq, false);
+                }
+                return;
+            }
+#endif
+            // Local ranges already completed synchronously during the first pass.
+            if (!Prefetch && initial && source == a.rank) return;
             for (uint32_t row = first; row < end; row += batchRows) {
                 copyBatch(base + row, end - row < batchRows ? end - row : batchRows);
+                if (sendExpert && *sendExpert < expert && OwnsDxCombine()) {
+                    if (Prefetch && initial->pending)
+                        ++initial->deferredDxChecks;
+                    else
+                        SendNextDxRowGroup(*sendExpert, *sendSeq, false);
+                }
             }
         });
     } else {
