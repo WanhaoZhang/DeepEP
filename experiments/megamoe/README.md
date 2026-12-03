@@ -269,12 +269,12 @@ BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。默认 `OFF` 时�
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8 | UDMA | MTE | MTE | MTE | UDMA |
+| W8A8 | MTE | MTE | MTE | MTE | UDMA |
 | BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。前向 Y 和反向 dX 都以完整 token 行发送，MTE 和 UDMA 使用相同的就绪条件。W8A8 反向按 256 行及尾组发布就绪。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
 
-构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。例如，W8A8 传入 `backward_redispatch="mte"` 即可将反向 X 重传切到 MTE。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
+构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。例如，W8A8 传入 `forward_dispatch="udma"` 即可将前向 Dispatch X 切到 UDMA。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
 
 已有 SDK 可通过 `SHMEM_ROOT`、`CATLASS_ROOT` 指定。仓内子模块须与[依赖锁文件](../../dependencies.lock.json)一致，且工作区干净。需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。wheel 位于 `dist/build-*/`，运行前按脚本输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 
