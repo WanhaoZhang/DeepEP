@@ -1,16 +1,28 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // Included inside MegaMoeTrainW8A8 after FusedTrain is declared. The producer has already published
-// the complete GM output rows. No Cube acknowledgement is required because
+// the completed GM output tile; no Cube acknowledgement is required because
 // packedY retains all tiles until the invocation's communication drain.
 #pragma once
 
-__aicore__ inline void FusedTrain::SendDxRows(uint32_t start, uint32_t rows)
+#ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline void FusedTrain::RetireDxPut()
 {
+    if (pendingDxPeer_ < 0) return;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, pendingDxExpert_,
+                                         pendingDxRow_, pendingDxRows_, UINT32_MAX, 256, 256, 0, 0, 0x4231,
+                                         pendingDxPeer_);
+#endif
+    aclshmemx_udma_qp_quiet(pendingDxPeer_, VCore() / 2);
+    pendingDxPeer_ = -1;
+}
+#endif
+
+__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows)
+{
+    const uint32_t start = Begin(expert) + row;
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes);
-#ifdef DEEPEP_MEGAMOE_UDMA
-    LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
-#endif
     auto record = [&](uint32_t row, uint32_t field)
                       __aicore__ { return uint32_t(I32(a.maps, uint64_t(start + row) * a.mapStride + field)); };
     const auto slot = [&](uint32_t row) __aicore__ { return uint64_t(record(row, 1)) * a.topk + record(row, 2); };
@@ -20,16 +32,28 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t start, uint32_t rows)
         while (end < rows && record(end, 0) == target) ++end;
 #ifdef DEEPEP_MEGAMOE_UDMA
         if (target != a.rank && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
-            MegaMoeUrma::PutIndexedRows(Peer(a.rank, peer.result), src + uint64_t(first) * rowBytes, end - first,
-                                        rowBytes, target, VCore() / 2,
-                                        reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
+            RetireDxPut();
+            LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
+            MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + first,
+                                                 end - first, UINT32_MAX, 256, 256, 0, 0, 0x4230, target);
+            MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result), src + uint64_t(first) * rowBytes, end - first, rowBytes, target,
+                                        VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
                                         [&](uint32_t i) __aicore__ { return slot(first + i); });
+            pendingDxPeer_ = target;
+#ifdef DEEPEP_MEGAMOE_TIMER
+            pendingDxExpert_ = expert;
+            pendingDxRow_ = row + first;
+            pendingDxRows_ = end - first;
+#endif
         } else
 #endif
         {
-            const uint64_t dst = reinterpret_cast<uint64_t>(Peer(target, peer.result));
+            const auto dst = Peer(target, peer.result);
+            MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + first,
+                                                end - first, UINT32_MAX, 256, 256, 0, 0, target == a.rank ? 0x4232 : 0x4233, target);
             for (uint32_t i = first; i < end; ++i)
-                Copy(dst + slot(i) * rowBytes, reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
+                Copy(reinterpret_cast<uint64_t>(dst) + slot(i) * rowBytes,
+                     reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
         }
         first = end;
     }

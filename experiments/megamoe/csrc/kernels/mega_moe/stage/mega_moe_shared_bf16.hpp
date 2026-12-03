@@ -322,13 +322,17 @@ __aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrai
     }
 }
 
+template <bool DxAlreadyComputed = false>
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
                                          MegaMoeTrainTimerDevice* capture)
 {
     if (s.mxDy.data) {
         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
         MegaMoeTrainW8A8::KernelGemm gemm(resource);
-        for (uint32_t job = 0; job < kSharedMxGradientJobs; ++job) BackwardMxProjection(s, gemm, job);
+        for (uint32_t job = 0; job < kSharedMxGradientJobs; ++job) {
+            // Jobs 2 and 4 produce gate and up dX. Streamed dX already retired both.
+            if (!DxAlreadyComputed || job == 0 || job % 2) BackwardMxProjection(s, gemm, job);
+        }
         return;
     }
     {

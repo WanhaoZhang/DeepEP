@@ -29,7 +29,7 @@ __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, 
     aclshmemx_udma_qp_quiet(peer, qp);
 }
 
-template <class DestinationRow>
+template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t rows,
                                       uint32_t rowBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
                                       uint32_t eventId, DestinationRow destinationRow)
@@ -49,7 +49,7 @@ __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8
                                                    aclshmemx_defer_t(state));
         }
     }
-    aclshmemx_udma_qp_quiet(peer, qp);
+    if constexpr (WaitForCompletion) aclshmemx_udma_qp_quiet(peer, qp);
 }
 
 }  // namespace MegaMoeUrma

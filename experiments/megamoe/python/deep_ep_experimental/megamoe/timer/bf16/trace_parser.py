@@ -17,6 +17,22 @@ from deep_ep._timer import core_info, merge_intervals, validate_event_lane, writ
 from . import protocol as p
 
 
+# The device reuses existing Timer slots for local shared work and asynchronous transfers.
+_BACKWARD_TASK_NAMES = {
+    ("AIC_BW_DHP", 0x4120): "AIC_BW_SHARED_DHP",
+    ("AIC_BW_DX", 0x4110): "AIC_BW_SHARED_DX_GATE",
+    ("AIC_BW_DX", 0x4111): "AIC_BW_SHARED_DX_UP",
+    ("AIV_BW_SWIGLU_GRAD", 0x4100): "AIV_BW_SHARED_SWIGLU_GRAD",
+    ("AIV_BW_SWIGLU_GRAD", 0x4101): "AIV_BW_SHARED_DZ_QUANT",
+    ("AIV_BW_DISPATCH", 0x2050): "AIV_BW_REDISPATCH_X_SUBMIT",
+    ("AIV_BW_DISPATCH", 0x2051): "AIV_BW_REDISPATCH_X_WAIT",
+    ("AIV_BW_DISPATCH", 0x2052): "AIV_BW_REDISPATCH_X_READY",
+    ("AIV_BW_COMBINE", 0x4230): "AIV_BW_COMBINE_PUT",
+    ("AIV_BW_COMBINE", 0x4232): "AIV_BW_COMBINE_LOCAL",
+    ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
+}
+
+
 def decode(path, rank):
     path = Path(path)
     raw = array("q")
@@ -112,6 +128,10 @@ def decode(path, rank):
                 task.pop("expert_id")
             if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
                 name = "AIV_BW_REDISPATCH_X"
+            name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
+            if "_BW_SHARED_" in name and "expert_id" in task:
+                task.pop("expert_id")
+                task["coordinate_system"] = "local_tokens"
             wave = {}
             if with_waves:
                 wave_id = raw[layout["waves"] + core * layout["wave_stride"] + slot]
@@ -156,13 +176,20 @@ def decode(path, rank):
 
 
 def chrome_events(events, origin, *, include_wait=True):
-    # A task envelope can contain more than one real dependency wait. Cut
-    # those intervals from its displayed work without moving other events.
+    # Remove time spent in dependency waits or in a Combine called by replay.
     waits = defaultdict(list)
+    replay_interruptions = defaultdict(list)
     for event in events:
+        core = event["core_id"]
+        span = (event["start_cycle"], event["end_cycle"])
         if event["name"].endswith("WAIT"):
-            waits[event["core_id"]].append((event["start_cycle"], event["end_cycle"]))
+            waits[core].append(span)
+        elif event["name"] in ("AIV_BW_COMBINE_PUT", "AIV_BW_COMBINE_LOCAL", "AIV_BW_COMBINE_MTE"):
+            replay_interruptions[core].append(span)
     waits = {core: merge_intervals(spans) for core, spans in waits.items()}
+    replay_interruptions = {
+        core: merge_intervals([*spans, *waits.get(core, ())]) for core, spans in replay_interruptions.items()
+    }
     result = []
     for event in events:
         name = event["name"]
@@ -171,7 +198,15 @@ def chrome_events(events, origin, *, include_wait=True):
             continue
         intervals = [(event["start_cycle"], event["end_cycle"])]
         if event["slot"] is not None and not is_wait:
-            for left, right in waits.get(event["core_id"], ()):
+            core = event["core_id"]
+            excluded = waits.get(core, ())
+            if name == "AIV_BW_REDISPATCH_X":
+                excluded = replay_interruptions.get(core, excluded)
+            for left, right in excluded:
+                if left >= event["end_cycle"]:
+                    break
+                if right <= event["start_cycle"]:
+                    continue
                 intervals = [(a, min(b, left)) for a, b in intervals if a < left] + [
                     (max(a, right), b) for a, b in intervals if b > right
                 ]
@@ -348,12 +383,26 @@ def backward_events(detail, *, include_wait=False):
     # ReduceAndRouteTopkGrad records one outer interval per AIV. Its per-peer
     # sends are available with their original timestamps in the detail trace.
     dp_stages = {e["args"]["core_id"]: e["args"] for e in detail if e["args"]["event_family"] == "AIV_BW_DP_REDUCE"}
+    parents = {
+        "AIC_BW_SHARED_DHP": "AIC_BW_SHARED_INPUTS",
+        "AIC_BW_SHARED_DX_GATE": "AIC_BW_SHARED_GRADS",
+        "AIC_BW_SHARED_DX_UP": "AIC_BW_SHARED_GRADS",
+        "AIV_BW_SHARED_SWIGLU_GRAD": "AIV_BW_SHARED_SWIGLU",
+        "AIV_BW_SHARED_DZ_QUANT": "AIV_BW_SHARED_SWIGLU",
+    }
+    shared_stages = {(e["args"]["core_id"], e["args"]["event_family"]): e["args"] for e in detail
+                     if e["args"]["event_family"] in parents.values() and e["args"]["task_id"] is None}
     result = []
     for event in detail:
         args = event["args"]
         family = args["event_family"]
         wait = event["cat"] == "wait"
         if family in ("KERNEL_TIMING", "AIV_BW_DECODE_GATE_UP"):
+            continue
+        # Keep the enclosing stage on one lane in the overview. The detail view
+        # retains each actual shared compute tile and its local-token coordinates.
+        enclosing = shared_stages.get((args["core_id"], parents.get(family)))
+        if enclosing and enclosing["start_cycle"] <= args["start_cycle"] and args["end_cycle"] <= enclosing["end_cycle"]:
             continue
         if family == "AIV_BW_DP_SEND":
             stage = dp_stages.get(args["core_id"])

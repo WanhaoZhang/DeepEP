@@ -135,6 +135,27 @@ def test_backward_replay_and_dy_dispatch_on_the_same_lane(timer, tmp_path):
     ]
 
 
+def test_backward_replay_yields_its_lane_to_combine(timer, tmp_path):
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True)
+    for family, start, end, flags in (
+        ("AIV_BW_DISPATCH", 101000, 110000, 0x2000),
+        ("AIV_BW_COMBINE", 103000, 105000, 0x4230),
+        ("AIV_BW_COMBINE_WAIT", 102000, 103000, 0x4231),
+    ):
+        put_event(timer, raw, layout, family, 0, start, end, core=2)
+        index = timer.p.DYNAMIC_NAMES.index(family)
+        slot = (2 * len(timer.p.DYNAMIC_NAMES) + index) * layout["capacity"]
+        raw[layout["metadata"] + slot * timer.p.METADATA_WORDS + 5] = flags
+    (tmp_path / "rank_0_backward_time.bin").write_bytes(raw.tobytes())
+    events = timer.export_rank(tmp_path, 0)
+    assert [(e["args"]["event_family"], e["ts"], e["dur"]) for e in events] == [
+        ("AIV_BW_REDISPATCH_X", 1, 1),
+        ("AIV_BW_COMBINE_PUT", 3, 2),
+        ("AIV_BW_REDISPATCH_X", 5, 5),
+    ]
+    assert all(e["tid"] == "group_0_AIV_1" for e in events)
+
+
 def test_schema_matches_device_header(timer):
     header = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
         encoding="utf-8"
@@ -212,6 +233,25 @@ def test_weight_gradient_coordinates_keep_reduction_dimension(timer, tmp_path):
     events, _ = timer.decode(path, 0)
     dw = next(e["task"] for e in events if e["name"] == "AIC_BW_DW2")
     assert dw["row_start"] == 128 and dw["k_count"] == 258 and dw["n_start"] == 256
+
+
+def test_streamed_shared_dx_and_replay_wait_use_their_physical_lanes(timer, tmp_path):
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True)
+    outer = timer.p.HEADER_WORDS + 2 * timer.p.FIXED_NAMES.index("AIC_BW_SHARED_GRADS")
+    raw[outer : outer + 2] = array("q", [101000, 109000])
+    for core, family, flag in ((0, "AIC_BW_DX", 0x4110), (2, "AIV_BW_DISPATCH", 0x2051)):
+        put_event(timer, raw, layout, family, 0, 103000, 105000, core=core)
+        index = timer.p.DYNAMIC_NAMES.index(family)
+        offset = layout["metadata"] + (core * len(timer.p.DYNAMIC_NAMES) + index) * layout["capacity"] * 7
+        raw[offset + 5] = flag
+    (tmp_path / "rank_0_backward_time.bin").write_bytes(raw.tobytes())
+    overview = timer.export_rank(tmp_path, 0)
+    assert [event["name"] for event in overview] == ["AIC_BW_SHARED_GRADS"]
+    detail = json.loads((tmp_path / "rank_0_backward_detail_trace.json").read_bytes())["traceEvents"]
+    tile = next(e for e in detail if e["args"]["event_family"] == "AIC_BW_SHARED_DX_GATE")
+    assert tile["args"]["coordinate_system"] == "local_tokens" and "expert_id" not in tile["args"]
+    waits = timer.export_rank(tmp_path, 0, include_wait=True)
+    assert any(e["name"] == "AIV_BW_REDISPATCH_X_WAIT_E2" and e["tid"] == "group_0_AIV_1" for e in waits)
 
 
 def test_backward_wave_wait_and_borrowed_dw2_remain_separate(timer, tmp_path):

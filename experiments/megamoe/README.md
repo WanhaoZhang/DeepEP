@@ -259,10 +259,10 @@ BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。默认 `OFF` 时�
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8 | MTE | UDMA | UDMA | MTE | UDMA |
-| BF16 | MTE | UDMA | UDMA | UDMA | UDMA |
+| W8A8 | UDMA | MTE | MTE | MTE | UDMA |
+| BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
-W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。前向 Y 和反向 dX 都以完整 token 行发送，MTE 和 UDMA 使用相同的就绪条件。W8A8 反向按 256 行及尾组发布就绪。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
+W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。普通 W8A8 训练以完整 token 行发送 Y 和 dX，反向按 256 行及尾组发布就绪。FlexBal 的物理专家使用 MTE Combine 时，前向 Y 和反向 dX 会在列块就绪后发送，对应的 UDMA Combine 使用整行。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
 
 构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。例如，W8A8 传入 `backward_redispatch="mte"` 即可将反向 X 重传切到 MTE。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
 
