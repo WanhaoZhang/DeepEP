@@ -101,6 +101,34 @@ def _shared_w1_transposed(w1):
     return _shared_operand(torch.cat((gate.T, up.T)))
 
 
+def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
+    weights = (w1, w2)
+    snapshot = None
+    if cacheable and all(not weight.is_inference() for weight in weights):
+        snapshot = tuple((weight._version, weight.data_ptr()) for weight in weights)
+        stream = torch.npu.current_stream(w1.device)
+        cached = owner._mx_shared_weight_planes.get(backward)
+        if cached is not None:
+            sources, saved_snapshot, planes, producer, ready = cached
+            if snapshot == saved_snapshot and all(source() is weight for source, weight in zip(sources, weights)):
+                if stream != producer:
+                    stream.wait_event(ready)
+                    for plane in planes:
+                        plane.record_stream(stream)
+                return planes
+
+    if backward:
+        planes = (*_shared_w1_transposed(w1), *_shared_operand(w2[0].T))
+    else:
+        planes = (*_shared_operand(w1), *_shared_operand(w2))
+    if snapshot is not None:
+        # The two layouts are immutable snapshots with separate readiness events.
+        owner._mx_shared_weight_planes[backward] = (
+            tuple(ref(weight) for weight in weights), snapshot, planes, stream, stream.record_event()
+        )
+    return planes
+
+
 def _token_operand(x):
     from torch.nn.functional import pad
 
@@ -533,11 +561,14 @@ class W8A8Function(torch.autograd.Function):
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
                     forward_operands = (*_shared_operand(source), *_shared_operand(sw1)) if recompute_shared else ()
+                    dgrad_planes = _shared_weight_planes(
+                        owner, sw1, sw2, backward=True,
+                        cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
+                    )
                     shared += (
                         *forward_operands,
                         *_shared_operand(contiguous_dy),
-                        *_shared_w1_transposed(sw1),
-                        *_shared_operand(sw2[0].T),
+                        *dgrad_planes,
                     )
                     native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                      and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
@@ -699,7 +730,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     if shared and buffer.shared_forward is None and buffer.shared_precision == "mxfp8":
                         sw1.record_stream(stream)
                         sw2.record_stream(stream)
-                        shared_planes = (*_shared_operand(sw1), *_shared_operand(sw2))
+                        shared_planes = _shared_weight_planes(
+                            buffer, sw1, sw2, cacheable=prepared is not None and buffer.fuse_shared_and_redispatch,
+                        )
                     weights_ready = stream.record_event()
                     forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
                 parallel = (shared_planes is not None and buffer.fuse_shared_and_redispatch

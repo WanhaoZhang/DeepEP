@@ -353,6 +353,7 @@ class SymmBuffer:
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
         self._mx_replica_scratch = None
+        self._mx_shared_weight_planes = {}
         self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._sequence = self._gradient_epoch = 0
@@ -704,6 +705,7 @@ class SymmBuffer:
                 self._balance.close()
                 self._balance = self.last_plan = None
             self._mx_replica_scratch = None
+            self._mx_shared_weight_planes.clear()
             self._plan = self._plan_bs = self._plan_key = None
             self._w8a8_backward_plan = None
             self._graph_plans.clear()

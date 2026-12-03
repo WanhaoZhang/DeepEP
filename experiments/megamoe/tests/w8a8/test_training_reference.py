@@ -317,6 +317,49 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
     assert epochs == [1, 1, 2, 3, 0, 3]
 
 
+def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    owner = SimpleNamespace(_mx_shared_weight_planes={})
+    waits, recorded = [], []
+
+    class Stream:
+        def record_event(self):
+            return object()
+
+        def wait_event(self, event):
+            waits.append(event)
+
+    producer, consumer = Stream(), Stream()
+    current = producer
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: current), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: recorded.append((tensor, stream)))
+    monkeypatch.setattr(implementation, "_shared_operand", lambda weight: (weight.clone(), torch.empty(1)))
+    w1, w2 = torch.zeros((1, 4, 2)), torch.zeros((1, 2, 2))
+
+    pack = implementation._shared_weight_planes
+    forward = pack(owner, w1, w2, cacheable=True)
+    backward = pack(owner, w1, w2, cacheable=True, backward=True)
+    assert backward is not forward
+    ready = owner._mx_shared_weight_planes[False][-1]
+    current = consumer
+    assert pack(owner, w1, w2, cacheable=True) is forward
+    assert waits == [ready]
+    assert [id(tensor) for tensor, _ in recorded] == list(map(id, forward))
+    assert all(stream is consumer for _, stream in recorded)
+
+    w1.add_(1)
+    updated = pack(owner, w1, w2, cacheable=True)
+    assert torch.equal(updated[0], torch.ones_like(w1))
+    assert pack(owner, w1, w2, cacheable=True, backward=True) is not backward
+    w2.data = torch.ones_like(w2)
+    assert torch.equal(pack(owner, w1, w2, cacheable=True)[2], torch.ones_like(w2))
+    assert pack(owner, w1.clone(), w2, cacheable=True)[0] is not updated[0]
+
+    with torch.inference_mode():
+        untracked = torch.zeros_like(w1)
+        assert pack(owner, untracked, w2, cacheable=True) is not pack(owner, untracked, w2, cacheable=True)
+
+
 def test_resident_replica_storage_is_shared_across_directions_with_private_launch_flags():
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda mapping, ready, push, cache: mapping)
