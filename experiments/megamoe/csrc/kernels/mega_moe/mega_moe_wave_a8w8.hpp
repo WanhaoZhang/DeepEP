@@ -1120,7 +1120,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
-        if (GetSubBlockIdx() == 1U) {
+        if (GetSubBlockIdx() == 1U && params_.workspaceInfo.combineRowsReady) {
             DispatchAndSendReadyRows();
             ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
             return;

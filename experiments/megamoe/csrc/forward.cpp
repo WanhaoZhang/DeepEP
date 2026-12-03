@@ -392,14 +392,18 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }
-    auto staging = AllocateW8ForwardStaging(tiling, options);
+    const bool flexbal = replica.has_value();
+    // FlexBal's MTE wave overlaps column-ready returns with the next wave.
+    constexpr uint32_t forwardUdma = MegaMoeTransport::ForwardDispatch | MegaMoeTransport::ForwardCombine;
+    auto staging = !flexbal || (tiling.udmaStages & forwardUdma)
+                       ? AllocateW8ForwardStaging(tiling, options)
+                       : torch::Tensor{};
     if (replica) {
         check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
         inputs.RecordIfForeign(*replica);
     }
     auto launch = &mega_moe_w8a8_training_forward_do;
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    const bool flexbal = replica.has_value();
     if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == (flexbal ? 71168 : 32768) &&
         local.args.f == 2560 && local.args.gateUp && !local.args.recompute &&
         UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit,

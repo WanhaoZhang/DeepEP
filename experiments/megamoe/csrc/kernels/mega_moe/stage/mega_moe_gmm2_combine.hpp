@@ -657,6 +657,12 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         }
 #endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
+            if (!gmmAddrInfo.combineRowsReady) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+                AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
+                continue;
+            }
             // Batch completed FIX writes only when the next input is already ready.
             // Each hidden tile still contributes to the counter for its own row group.
             const uint32_t group = mLoc / L1_TILE_M_256;
@@ -864,6 +870,12 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
             Gmm2AicMmadGeneric<CombineQuantMode, BlockMmad, IsShared, IsLayered, NotifyCombineTileReady>(
                 localBlockMmadContext.blockMmad, workSet, gmmAddrInfo, config, startLoopIdx, tileNum, rowOffsetInExpert,
                 gmTileSequence);
+        }
+    } else if constexpr (NotifyCombineTileReady) {
+        if (GetSubBlockIdx() == 1U && !gmmAddrInfo.combineRowsReady) {
+            using MakeLayoutC = typename KernelConfig::MakeLayoutC;
+            CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
+                                                     *gmTileSequence, config, startLoopIdx, tileNum);
         }
     }
 }
