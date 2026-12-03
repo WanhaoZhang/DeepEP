@@ -130,7 +130,10 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
 @pytest.mark.parametrize("save_shared", [True, False])
 @pytest.mark.parametrize("framework_backward", [True, False])
 @pytest.mark.parametrize("use_prepared", [False, True])
-def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_shared, framework_backward, use_prepared):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_autograd_shared_save_and_native_replay(
+    monkeypatch, route_mode, save_shared, framework_backward, use_prepared, legacy
+):
     """The backward plan receives source X, forward routes and the matching shared state."""
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     m = 3
@@ -143,6 +146,9 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
         torch.ones(shape, dtype=x.dtype, requires_grad=True)
         for shape in ((1, 2 * f, h), (1, h, f), (1, 2 * f, h), (1, h, f))
     )
+    canonical = (w1, w2)
+    if legacy:
+        w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared):
@@ -199,7 +205,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
                 assert (shared[3] == 42).all()
             shared[4].fill_(4)
             shared[5].fill_(5)
-        return dy, torch.ones_like(p), torch.ones_like(w1), torch.ones_like(w2), None
+        return dy, torch.ones_like(p), *(torch.ones_like(w) for w in canonical), None
 
     monkeypatch.setattr(op, "_launch_forward", launch)
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
@@ -236,7 +242,7 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
             dgrad = forward.transpose(-1, -2).contiguous()
             return op.PreparedW8A8Weight((forward, forward), (dgrad, dgrad), stream, None)
 
-        prepared = tuple(snapshot(w) for w in (w1, w2))
+        prepared = tuple(snapshot(w) for w in canonical)
         monkeypatch.setattr(op, "_block_quant", lambda _: pytest.fail("prepared routed weights were requantized"))
     y, _ = op.W8A8Function.apply(owner, 0.0, x, ids, p, w1, w2, torch.empty_like(x), sw1, sw2, prepared)
     if use_prepared:
@@ -276,7 +282,8 @@ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype)
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["2d", "1d"])
-def test_prepared_weights_match_independent_transpose(dtype, mode):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
@@ -284,8 +291,9 @@ def test_prepared_weights_match_independent_transpose(dtype, mode):
     from experiments.megamoe.tests.w8a8.block_weights import block_quant
 
     weights = [torch.randn(shape).to(dtype).npu().transpose(-1, -2) for shape in ((3, 64, 256), (3, 128, 64))]
+    inputs = [w.transpose(-1, -2).contiguous() for w in weights] if legacy else weights
     options = {} if mode == "2d" else {"weight_quant": "1d"}
-    for weight, packed in zip(weights, prepare_w8a8_weights(*weights, **options)):
+    for weight, packed in zip(weights, prepare_w8a8_weights(*inputs, **options)):
         for matrix, pair in ((weight, packed.forward_pair), (weight.transpose(-1, -2), packed.dgrad_pair)):
             matrix = matrix.bfloat16().contiguous()
             if mode == "2d":

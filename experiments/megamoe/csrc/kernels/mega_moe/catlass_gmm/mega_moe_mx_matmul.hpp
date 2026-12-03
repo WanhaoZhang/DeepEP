@@ -36,7 +36,7 @@ struct MxStageTileCopy : Base {
 
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
-template <class Config>
+template <class Config, bool WeightRowMajor = false>
 class CatlassMxMatmul {
     using A = typename Config::ElementAType;
     using B = typename Config::ElementBType;
@@ -46,7 +46,8 @@ class CatlassMxMatmul {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
     using Col = Catlass::layout::ColumnMajor;
-    using BLayout = std::conditional_t<Config::IS_WEIGHT_NZ, Catlass::layout::nZ, Catlass::layout::ColumnMajor>;
+    using BLayout = std::conditional_t<Config::IS_WEIGHT_NZ, Catlass::layout::nZ,
+                                       std::conditional_t<WeightRowMajor, Row, Col>>;
     using SALayout = decltype(tla::MakeMxScaleLayout<SA, Row, false>(uint32_t{}, uint32_t{}));
     // Weight scales are [N, ceil(K/64), 2]: contiguous K-scale pairs for each N.
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));

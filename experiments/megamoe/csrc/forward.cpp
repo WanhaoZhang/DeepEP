@@ -100,19 +100,23 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                     "optional MegaMoE tensors must be on the same NPU");
     }
     const int64_t bs = x.size(0), h = x.size(1), topk = topk_ids.size(1);
-    const int64_t experts = weight1.size(0), hidden = weight1.size(1);
+    const int64_t experts = weight1.size(0), hidden = is_a8w4 ? weight1.size(1) : tiling_.hiddenDim;
     TORCH_CHECK(bs > 0 && h >= 1024 && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
     TORCH_CHECK(topk >= 1 && topk <= 32 && topk_ids.sizes() == topk_weights.sizes() && topk_ids.size(0) == bs,
                 "top-k tensors must have matching [bs, topk] shapes");
     TORCH_CHECK(hidden >= 512 && hidden <= 8192 && hidden % 256 == 0, "invalid weight1 hiddenDim");
-    const int64_t weight1_last = is_a8w4 ? h / 2 : h;
-    const int64_t weight2_last = is_a8w4 ? hidden / 4 : hidden / 2;
-    TORCH_CHECK(weight1.size(2) == weight1_last,
-                is_a8w4 ? "packed A8W4 weight1 shape must be [local_experts, hiddenDim, h/2]"
-                        : "A8W8 weight1 shape must be [local_experts, hiddenDim, h]");
-    TORCH_CHECK(weight2.sizes() == torch::IntArrayRef({experts, h, weight2_last}),
-                is_a8w4 ? "packed A8W4 weight2 shape must be [local_experts, h, hiddenDim/4]"
-                        : "A8W8 weight2 shape must be [local_experts, h, hiddenDim/2]");
+    bool row_major_weight = false;
+    if (is_a8w4) {
+        TORCH_CHECK(weight1.size(2) == h / 2 && weight2.sizes() == torch::IntArrayRef({experts, h, hidden / 4}),
+                    "Expected packed A8W4 weights [E,2F,H/2] and [E,H,F/2]");
+    } else {
+        const bool canonical = weight1.sizes() == torch::IntArrayRef({experts, hidden, h}) &&
+                               weight2.sizes() == torch::IntArrayRef({experts, h, hidden / 2});
+        row_major_weight = weight1.sizes() == torch::IntArrayRef({experts, h, hidden}) &&
+                           weight2.sizes() == torch::IntArrayRef({experts, hidden / 2, h});
+        TORCH_CHECK(canonical || row_major_weight,
+                    "A8W8 weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]");
+    }
     TORCH_CHECK(weight_scales1.sizes() == torch::IntArrayRef({experts, hidden, CeilDiv(h, int64_t{64}), 2}),
                 "weight_scales1 shape must be [local_experts, hiddenDim, ceil(h/64), 2]");
     TORCH_CHECK(weight_scales2.sizes() == torch::IntArrayRef({experts, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
@@ -200,6 +204,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         SharedBF16Launch local(shared, x, 0, StreamAllocations{}, false, false, platform_.block_dim);
         auto launch_tiling = tiling_;
         launch_tiling.udmaStages = udma_stages;
+        launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
         if (local.args.mxW2.data) ConfigureSharedMXRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());

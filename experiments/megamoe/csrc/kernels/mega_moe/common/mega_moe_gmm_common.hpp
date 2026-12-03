@@ -36,7 +36,7 @@ struct BlockMmadSelector;
 
 template <typename C>
 struct BlockMmadSelector<false, C> {
-    using type = CatlassMxMatmul<C>;
+    using type = CatlassMxMatmul<C, C::IS_WEIGHT_ROW_MAJOR>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -56,12 +56,13 @@ struct BlockMmadSelector<true, C> {
 template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC,
           typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ = false, bool TopkWeightsPrefetch = false,
           bool IsShared = false, bool IsLayered = false, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
-          bool FuseGateUp = false>
+          bool FuseGateUp = false, bool IsWeightRowMajor = false>
 struct Config {
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsLayered && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;
     static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+    static constexpr bool IS_WEIGHT_ROW_MAJOR = IsWeightRowMajor;
     static constexpr bool TOPK_WEIGHTS_PREFETCH = TopkWeightsPrefetch;
     using ElementAType = ElementA;
     using ElementBType = ElementB;
@@ -83,7 +84,8 @@ struct Config {
 
     using LayoutBias = Te::NDExtLayoutPtn;
     using LayoutB = Std::conditional_t<IsA8W4, Te::ZNLayoutPtn,
-                                       Std::conditional_t<IsWeightNZ, Te::ZNLayoutPtn, Te::DNExtLayoutPtn>>;
+                    Std::conditional_t<IsWeightNZ, Te::ZNLayoutPtn,
+                    Std::conditional_t<IsWeightRowMajor, Te::NDExtLayoutPtn, Te::DNExtLayoutPtn>>>;
 
     using MakeLayoutA = Te::FrameLayoutFormat<LayoutA, Std::Int<C0_SIZE_A>>;
     using MakeLayoutB = Te::FrameLayoutFormat<LayoutB, Std::Int<C0_SIZE_B>>;
