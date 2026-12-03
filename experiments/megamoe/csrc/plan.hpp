@@ -34,6 +34,7 @@ void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub);
 
 struct W8A8ForwardState {
     torch::Tensor counts;
+    torch::Tensor offsets;
     torch::Tensor dispatch;
     torch::Tensor scales;
     torch::Tensor routes;

@@ -77,6 +77,7 @@ PYBIND11_MODULE(_C, module)
         });
     py::class_<W8A8ForwardState>(module, "W8A8ForwardState")
         .def_readonly("counts", &W8A8ForwardState::counts)
+        .def_readonly("offsets", &W8A8ForwardState::offsets)
         .def_readonly("dispatch", &W8A8ForwardState::dispatch)
         .def_readonly("scales", &W8A8ForwardState::scales)
         .def_readonly("routes", &W8A8ForwardState::routes)

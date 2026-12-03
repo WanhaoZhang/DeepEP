@@ -342,6 +342,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     auto options = x.options();
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
+        torch::empty({e + 1}, options.dtype(torch::kInt32)),
         save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8))
                           : torch::Tensor{},
         save_dispatched_x && !dispatch_bf16 ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
@@ -351,6 +352,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                      : torch::Tensor{},
         torch::Tensor{}};
     auto tiling = tiling_;
+    tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
     tiling.udmaStages = udma_stages;
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;

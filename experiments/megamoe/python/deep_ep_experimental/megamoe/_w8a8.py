@@ -449,7 +449,7 @@ class W8A8Function(torch.autograd.Function):
             out.copy_((out.float() + sy.float()).to(out.dtype))
         if capture is not None:
             capture.forward = state.timer
-        offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
+        offsets = state.offsets
         ctx.dispatch_bf16 = owner.dispatch_bf16
         ctx.source_replay = replay_x
         routes = state.routes
@@ -457,7 +457,8 @@ class W8A8Function(torch.autograd.Function):
         dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
         scales = state.scales if owner.save_dispatched_x else None
         token = ts = None
-        ctx.expert_counts = state.counts.to("cpu", non_blocking=True)
+        layout = state.counts if ctx.rebuild_dispatch is not None else offsets[-1:]
+        ctx.backward_layout = layout.to("cpu", non_blocking=True)
         ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
             buffers.extend(t for t in (dispatch, scales, token, ts) if t is not None)
@@ -520,11 +521,12 @@ class W8A8Function(torch.autograd.Function):
                 finish_shared = None
                 if sw1 is not None and ctx.shared_backward is not None:
                     finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
-                counts = ctx.expert_counts
-                if isinstance(counts, torch.Tensor):
-                    ctx.counts_ready.synchronize()
-                    counts = counts.tolist()
-                rows = sum(counts)
+                ctx.counts_ready.synchronize()
+                if ctx.rebuild_dispatch is not None:
+                    counts = ctx.backward_layout.tolist()
+                    rows = sum(counts)
+                else:
+                    rows = int(ctx.backward_layout.item())
                 maps = routes[:rows]
                 if not ctx.recompute:
                     saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)

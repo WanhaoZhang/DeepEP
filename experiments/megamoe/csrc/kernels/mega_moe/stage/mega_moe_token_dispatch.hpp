@@ -856,6 +856,17 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
     DataCopyPad(expertTokenNumsOut, scratch.expertTokenNumsOutTensor,
                 {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    if (params.tilingData->savedExpertOffsets) {
+        // Use the same physical counts just exported for the W8A8 forward.
+        auto* offsets = reinterpret_cast<__gm__ int32_t*>(params.tilingData->savedExpertOffsets);
+        int32_t rows = 0;
+        WriteGmByPassDCache(offsets, rows);
+        for (uint32_t expert = 0; expert < common.moeExpertPerRank; ++expert) {
+            rows += scratch.expertTokenNumsOutTensor.GetValue(expert);
+            WriteGmByPassDCache(offsets + expert + 1, rows);
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
 }
 
 }  // namespace MegaMoeImpl

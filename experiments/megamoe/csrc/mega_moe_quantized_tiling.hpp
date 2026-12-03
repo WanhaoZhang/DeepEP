@@ -216,5 +216,6 @@ struct MegaMoeTilingData {
     uint64_t homeMX[4]{};  // W1, S1, W2, S2 for resident expert slots
     uint64_t rankAdmission{};
     bool sharedGateUpPrepared{};
+    uint64_t savedExpertOffsets{};
 };
 #endif
