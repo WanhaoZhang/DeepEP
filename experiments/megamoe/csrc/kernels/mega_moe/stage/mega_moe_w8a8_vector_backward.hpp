@@ -87,24 +87,44 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
 
     for (uint32_t row = worker * batch; row < rows; row += workers * batch) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
-        for (uint32_t col = 0; col < f; col += 256) {
-            const uint32_t cols = f - col < 256 ? f - col : 256;
-            if (compressed) {
-                GlobalTensor<float> lo, hi;
-                lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
-                hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
-                lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                const uint32_t half = cols / 2;
-                const uint64_t off = (uint64_t(row) * f + col) / 2;
-                DataCopyExtParams p{uint16_t(take), half * 4, (f / 2 - half) * 4, (f - half) / 8, 0};
-                DataCopyPadExtParams<float> pad{false, 0, 0, 0};
-                SyncFunc<HardEvent::V_MTE2>();
-                DataCopyPad(products[col], lo[off], p, pad);
-                DataCopyPad(products[col + half], hi[off], p, pad);
-                SyncFunc<HardEvent::MTE2_V>();
-            } else {
-                swi.LoadDpProducts(row, col, take, cols, products);
+        if (compressed && f % 256U == 0) {
+            constexpr uint32_t kHalfTile = 128;
+            GlobalTensor<float> lo, hi;
+            lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+            hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+            lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            const uint64_t off = uint64_t(row) * f / 2U;
+            const uint16_t blocks = static_cast<uint16_t>(take * (f / 256U));
+            // Each GM plane is contiguous. Interleave its half-tiles in UB
+            // without changing the feature order seen by ReduceSum.
+            const DataCopyExtParams copy{blocks, kHalfTile * sizeof(float), 0,
+                                         kHalfTile * sizeof(float) / 32U, 0};
+            const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            SyncFunc<HardEvent::V_MTE2>();
+            DataCopyPad(products, lo[off], copy, pad);
+            DataCopyPad(products[kHalfTile], hi[off], copy, pad);
+            SyncFunc<HardEvent::MTE2_V>();
+        } else {
+            for (uint32_t col = 0; col < f; col += 256) {
+                const uint32_t cols = f - col < 256 ? f - col : 256;
+                if (compressed) {
+                    GlobalTensor<float> lo, hi;
+                    lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+                    hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+                    lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    const uint32_t half = cols / 2;
+                    const uint64_t off = (uint64_t(row) * f + col) / 2;
+                    DataCopyExtParams p{uint16_t(take), half * 4, (f / 2 - half) * 4, (f - half) / 8, 0};
+                    DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+                    SyncFunc<HardEvent::V_MTE2>();
+                    DataCopyPad(products[col], lo[off], p, pad);
+                    DataCopyPad(products[col + half], hi[off], p, pad);
+                    SyncFunc<HardEvent::MTE2_V>();
+                } else {
+                    swi.LoadDpProducts(row, col, take, cols, products);
+                }
             }
         }
         PipeBarrier<PIPE_V>();
