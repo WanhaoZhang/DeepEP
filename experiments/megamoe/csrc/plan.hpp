@@ -207,7 +207,8 @@ private:
     static WeightLayout ResolveWeightLayout(const torch::Tensor& w1, const torch::Tensor& w2, int64_t k);
     void ClearWindowControl() const;
     torch::Tensor AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights, const torch::Tensor& w1,
-                                const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode);
+                                const torch::Tensor& w2, int64_t max_recv, int phase, const std::string& mode,
+                                int64_t shared_activation_elements = 0);
     MegaMoeBf16TilingData TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                         int64_t max_recv, double limit, const std::string& mode, uint32_t weight_type,
                                         bool trans_w);

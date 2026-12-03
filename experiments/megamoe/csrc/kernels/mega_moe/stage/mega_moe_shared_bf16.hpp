@@ -43,9 +43,9 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
     return result;
 }
 
-template <class LA, class LB, bool CacheReads = false>
+template <class LA, class LB, bool CacheReads = false, bool PublishRows = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
-                              uint32_t m, uint32_t n, uint32_t k)
+                              uint32_t m, uint32_t n, uint32_t k, __gm__ int32_t* rowReady = nullptr)
 {
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
@@ -55,15 +55,21 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     auto b =
         tla::MakeTensor(Plane<CacheReads>(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
-    Swizzle scheduler({m, n, k}, Catlass::MakeCoord(128U, 256U));
+    constexpr uint32_t tileM = MegaMoeImpl::kBf16SharedDownRows;
+    constexpr uint32_t tileN = MegaMoeImpl::kBf16SharedDownColumns;
+    Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
         auto shape = scheduler.GetActualBlockShape(coord);
-        const uint32_t i = coord.m() * 128U, j = coord.n() * 256U;
+        const uint32_t i = coord.m() * tileM, j = coord.n() * tileN;
         auto aa = tla::GetTile(a, tla::MakeCoord(i, 0U), tla::MakeShape(shape.m(), shape.k()));
         auto bb = tla::GetTile(b, tla::MakeCoord(0U, j), tla::MakeShape(shape.k(), shape.n()));
         auto cc = tla::GetTile(c, tla::MakeCoord(i, j), tla::MakeShape(shape.m(), shape.n()));
         mm(aa, bb, cc, shape);
+        if constexpr (PublishRows) {
+            MegaMoeImpl::SyncFuncStatic<HardEvent::FIX_S, EVENT_ID0>();
+            AtomicAdd(rowReady + coord.m() * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+        }
     }
     PipeBarrier<PIPE_ALL>();
 }

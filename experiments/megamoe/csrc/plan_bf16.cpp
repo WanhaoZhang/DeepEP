@@ -251,7 +251,7 @@ void BF16Plan::ClearWindowControl() const
 
 torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights,
                                       const torch::Tensor& weight1, const torch::Tensor& weight2, int64_t maxRecv,
-                                      int phase, const std::string& mode)
+                                      int phase, const std::string& mode, int64_t shared_activation_elements)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
@@ -269,7 +269,8 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
     const int64_t gemmTasks = CeilDiv(std::max(tiles, phase == 0 ? int64_t(0) : dwTiles), groups);
     // Budget dP send events across all peer/expert pairs, independently of their AIV assignment.
     const int64_t sendTasks = phase == 0 ? 0 : int64_t(world_size_) * e;
-    const int64_t bound = std::max(gemmTasks, sendTasks) + 4 * e + 32;
+    const int64_t sharedTasks = CeilDiv(shared_activation_elements, 4096 * groups);
+    const int64_t bound = std::max(gemmTasks + sharedTasks, sendTasks) + 4 * e + 32;
     const int capacity = static_cast<int>(CeilDiv(std::max(bound, int64_t(128)), int64_t{64}) * 64);
     TORCH_CHECK(capacity <= kMaxCapacity, "training Timer task capacity exceeds supported bound");
     const Layout layout{static_cast<int>(groups * 3), capacity};

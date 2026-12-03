@@ -425,9 +425,10 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
-    const torch::Tensor timer =
-        captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output)
-                     : torch::Tensor();
+    const int64_t sharedElements = shared.size() == 4 ? shared[3].numel() / 2 : 0;
+    const torch::Tensor timer = captureTimer
+        ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, sharedElements)
+        : torch::Tensor();
     auto context = Context(x);
     CheckTensor(x, 2, "x");
     CheckTensor(topkIds, 2, "topk_ids");
@@ -459,6 +460,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t n = weightLayout.n;
     TORCH_CHECK(shared.empty() || shared.size() == 4, "Expected X, shared W1, W2 and Gate/Up");
     SharedBF16Launch local(shared, x, swigluLimit, allocations_, false);
+    local.AllocateBf16ForwardFlags(x, platform_.aic);
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
                                 weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
 
