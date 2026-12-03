@@ -79,7 +79,7 @@ __aicore__ inline void UnpermuteW8A8Pipelined(const TokenUnpermuteConfig& contex
         }
         Cast(result, sum, RoundMode::CAST_RINT, common.tokenHiddenDim);
         if (context.sharedOutput) {
-            const int32_t group = token / 256U;
+            const int32_t group = token / context.sharedDownRows;
             if (context.sharedDownReady && readyGroup != group) {
                 WaitUntilGmFlagAtLeast(context.sharedDownReady + group * INT_CACHELINE,
                                        CeilDiv(common.tokenHiddenDim, 256U));

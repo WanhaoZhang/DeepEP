@@ -319,7 +319,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto dw2 = torch::empty({e, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
     TrainParams a{};
     a.transposeWeightGrad = transpose_weight_grad;
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic);
     a.shared = local.args;
     a.rank = rank_;
     a.world = world_;
@@ -410,7 +410,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (a.shared.w1 ? 3 * platform_.aic : 0);
     a.pipeline = scratch({flags * 16}, torch::kInt32);
     auto timer = capture_timer
-                     ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute)
+                     ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute,
+                                         int64_t{a.shared.m} * a.shared.f)
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     auto launch = &mega_moe_w8a8_backward_do;

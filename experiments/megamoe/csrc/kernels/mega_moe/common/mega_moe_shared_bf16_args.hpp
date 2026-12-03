@@ -6,7 +6,7 @@ namespace MegaMoeImpl {
 struct SharedMXPair {
     uint64_t data, scale;
 };
-enum class SharedWaveFlag : uint32_t { InputHandshake, GateUpDone, ActivationDone, Count };
+enum class SharedWaveFlag : uint32_t { InputHandshake, GateUpDone, ActivationDone, RoutedTilePending, Count };
 enum class Bf16SharedForwardFlag : uint32_t { RouteReady, GateUpDone, RoutedTileSubmitted, ActivationDone, Count };
 constexpr uint32_t kBf16SharedDownRows = 128;
 constexpr uint32_t kBf16SharedDownColumns = 256;

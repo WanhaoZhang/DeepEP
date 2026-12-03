@@ -51,7 +51,6 @@ __schedmode__(1) __global__
                 workspace, &tiling, nullptr, timer);
         op.Process();
     } else {
-        if (shared.w1 && !shared.mxW2.data) MegaMoeSharedBF16::Forward(shared, nullptr);
         MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3,
                                      MegaMoeImpl::COMBINE_NO_QUANT, false, false>
             op;
@@ -59,7 +58,7 @@ __schedmode__(1) __global__
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);
         op.BindForwardStaging(staging);
-        op.ProcessWithSharedMX(shared);
+        op.ProcessWithSharedExpert(shared);
     }
 #endif
 }
@@ -119,7 +118,6 @@ __schedmode__(1) __global__
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);
     timer.Start(MegaMoeTrainTimer::KERNEL_TIMING);
-    if (shared.w1 && !shared.mxW2.data) MegaMoeSharedBF16::Forward(shared, timer.Enabled() ? &timer : nullptr);
     MegaMoeImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, 4, MegaMoeImpl::COMBINE_NO_QUANT, true,
                                  false>
         op;
@@ -127,7 +125,7 @@ __schedmode__(1) __global__
             workspace, &tiling, nullptr);
     op.BindTrainingState(dispatch, scales, routes, gateUp, staging);
     op.SetTrainingTimer(timer.Enabled() ? &timer : nullptr);
-    op.ProcessWithSharedMX(shared);
+    op.ProcessWithSharedExpert(shared);
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
 #endif

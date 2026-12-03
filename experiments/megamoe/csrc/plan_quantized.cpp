@@ -241,7 +241,7 @@ void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub)
     tiling.bf16Dispatch = 1;
     tiling.dispatchBufferConfig = DispatchConfig(tiling, ub);
 }
-void ConfigureSharedMXRouting(MegaMoeTilingData& tiling, uint32_t ub)
+void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub)
 {
     SetSendMaskConfigs(tiling, ub, true);
 }

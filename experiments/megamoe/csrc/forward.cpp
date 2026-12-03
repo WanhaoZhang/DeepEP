@@ -206,7 +206,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         launch_tiling.udmaStages = udma_stages;
         launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        if (local.args.mxW2.data) ConfigureSharedMXRouting(launch_tiling, platform_.ub);
+        if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
@@ -266,8 +266,10 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t dispatchTiles = recompute ? 0 : rowTiles + 2 * experts;
     // Each borrowed dW2 tile may split one dHp wait into two intervals.
     const int64_t dw2Tiles = recompute ? 0 : experts * CeilDiv(CeilDiv(ffn, tile) * CeilDiv(h, tile), int64_t{groups});
-    const int64_t bound =
-        backward ? std::max({coreTiles + dw2Tiles, dw1Tiles, dispatchTiles}) : 2 * activationTiles + sharedTiles;
+    const int64_t sharedBackwardTiles = sharedElements && backward
+        ? 2 * CeilDiv(like.size(0), int64_t{MegaMoeImpl::kBf16SharedDownRows}) : 0;
+    const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles})
+                                   : 2 * activationTiles + sharedTiles;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     // The requested all-flag diagnostic can produce more records than GEMM
     // tasks. Keep the same 256MiB per-phase hard limit below.
@@ -366,9 +368,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
     }
-    if (local.args.mxW2.data) ConfigureSharedMXRouting(tiling, platform_.ub);
+    if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
-        const int64_t sharedElements = local.args.mxW2.data ? m * local.args.f : 0;
+        const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }

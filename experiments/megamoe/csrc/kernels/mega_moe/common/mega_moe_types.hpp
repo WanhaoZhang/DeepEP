@@ -120,6 +120,8 @@ struct GMMAddrInfo {
     __gm__ int32_t* gmm2CombineSyncCounter;
     __gm__ int32_t* gmmToEpilogueFlag;
     __gm__ int32_t* gmm1TileStatus;
+    __gm__ int32_t* gmm1UbTicket = nullptr;
+    int32_t* gmm1UbSequence = nullptr;
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
     MegaMoeSharedBF16::ActivationCursor* sharedActivation = nullptr;

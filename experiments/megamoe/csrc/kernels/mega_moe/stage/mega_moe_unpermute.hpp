@@ -24,6 +24,7 @@ struct TokenUnpermuteConfig {
     AivJobContext job;
     uint64_t sharedOutput = 0;
     __gm__ int32_t* sharedDownReady = nullptr;
+    uint32_t sharedDownRows = 256U;
     uint32_t quantTokenSizeBytes;
     uint32_t fullTokenChunkJobCount;
     MegaMoeUnpermuteBufferConfig fullTokenChunkConfig;
@@ -197,7 +198,7 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
         WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
         Cast(scratch.dataResTensor, scratch.dataResFp32Tensor, RoundMode::CAST_RINT, common.tokenHiddenDim);
         if (context.sharedOutput) {
-            const int32_t group = tokenIdx / 256;
+            const int32_t group = tokenIdx / context.sharedDownRows;
             if (context.sharedDownReady && readyGroup != group) {
                 WaitUntilGmFlagAtLeast(context.sharedDownReady + group * INT_CACHELINE,
                                        CeilDiv(common.tokenHiddenDim, 256U));

@@ -132,7 +132,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - `dispatch_bf16=False`（默认）时，源卡沿 H 将 X 和 dY 量化成 E4M3，连同 E8M0 scale 发送。专家端需要 token 向操作数时，先解码为 BF16，再沿 token 量化。设为 `True` 时，需要 token 方向的阶段搬原始 BF16，两个方向各自从原值量化。前向只需要 H 方向时，两种设置都发 MXFP8。重传和本地路由使用相同的量化规则。
 - 框架回调在默认模式下可返回 `(X_h, scale_h, p)`，原值模式下可返回 `(X_bf16, p)`。框架也可按所选模式预先准备好方向，返回 `(X_h, scale_h, X_token, scale_token, p)`。已保存 Gate/Up 时，后者的 H 向数据和 scale 可传 `None`。X 和 p 都按本地专家、源 rank、源内 token/slot 排列。token 向量化从每个专家的首行起每 32 行一组，GEMM 存储补齐到 64 行。
 - 共享专家使用 `num_shared_experts=1`，共享 Gate/Up 默认以 BF16 保存。`save_shared_gate_up=False` 时，反向从本地 X 和共享 W1 重算。该选项独立于路由专家的 `gmm1_save_type`。共享权重的 GMM1 输出通道按 Gate、Up 排列。
-- W8A8 共享投影默认使用 MXFP8，三个投影分别舍入到 BF16。前向把本地 Gate/Up 投影与路由准备并行，Down 投影与路由输出还原并行。`shared_precision="bf16"` 可选用 BF16 共享投影。
+- W8A8 共享投影默认使用 MXFP8，三个投影分别舍入到 BF16。`shared_precision="bf16"` 改用 BF16 投影。两种精度的推理和训练前向使用同一 Wave 调度，Gate/Up 与路由准备并行，SwiGLU 按 tile 穿插，Down 按行组交给 Unpermute。
 - 共享专家融合前向时，路由 Wave 按接收容量分配临时区。路由传 MXFP8 X 时，共享投影复用源卡 H 向量化结果；路由传 BF16 X 时，共享投影在源卡量化，路由 GMM1 在专家卡量化。框架执行共享前向时，路由临时区仍按原条件使用 8 槽。
 - 前向融合后，框架可在调用前设置 `sym_buffer.shared_backward`。回调接收本地 X、两份共享权重、保存的 Gate/Up（重算时为 `None`）、dY 和裁剪上限，返回等待函数。等待函数返回共享 dX、dW1、dW2。反向先发起共享回调，框架可将共享计算与 X 重传重叠。算子在启动路由反向 kernel 前调用等待函数，路由 kernel 结束后合并两支 dX。未设置回调时，共享梯度在反向 kernel 内计算。每次前向分别记录其共享回调和路由重传回调。
 - `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向使用转置布局的 W1、W2，分别计算 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。

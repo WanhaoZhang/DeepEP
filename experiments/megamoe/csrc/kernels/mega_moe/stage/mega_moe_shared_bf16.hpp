@@ -43,9 +43,10 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
     return result;
 }
 
-template <class LA, class LB, bool CacheReads = false, bool PublishRows = false>
+template <class LA, class LB, bool CacheReads = false, bool PublishRows = false, bool WaitRows = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
-                              uint32_t m, uint32_t n, uint32_t k, __gm__ int32_t* rowReady = nullptr)
+                              uint32_t m, uint32_t n, uint32_t k, __gm__ int32_t* rowReady = nullptr,
+                              uint32_t producers = 0)
 {
     using MM =
         Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
@@ -58,9 +59,16 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     constexpr uint32_t tileM = MegaMoeImpl::kBf16SharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kBf16SharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
+    uint32_t previousRow = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
         auto shape = scheduler.GetActualBlockShape(coord);
+        if constexpr (WaitRows) {
+            if (coord.m() != previousRow) {
+                MegaMoeImpl::WaitUntilGmFlagAtLeast(rowReady + coord.m() * MegaMoeImpl::INT_CACHELINE, producers);
+                previousRow = coord.m();
+            }
+        }
         const uint32_t i = coord.m() * tileM, j = coord.n() * tileN;
         auto aa = tla::GetTile(a, tla::MakeCoord(i, 0U), tla::MakeShape(shape.m(), shape.k()));
         auto bb = tla::GetTile(b, tla::MakeCoord(0U, j), tla::MakeShape(shape.k(), shape.n()));
@@ -275,27 +283,6 @@ struct ActivationCursor {
     }
 };
 
-__aicore__ inline void Forward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
-{
-    if constexpr (g_coreType == AIC) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
-        Catlass::Arch::Resource<Arch> resource;
-        Projections(s, resource);
-    }
-    Fence();
-    if constexpr (g_coreType == AIV) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_SHARED_SWIGLU);
-        Activation<false>(s);
-    }
-    Fence();
-    if constexpr (g_coreType == AIC) {
-        MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN);
-        Catlass::Arch::Resource<Arch> resource;
-        Matmul<Row, Col>(resource, s.activation, s.w2, s.output, s.m, s.h, s.f);
-    }
-    Fence();
-}
-
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.recompute) Projections(s, resource);
@@ -338,7 +325,7 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
             Matmul<Col, Row, true>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
         }
-        {
+        if constexpr (!DxAlreadyComputed) {
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DX_GATE);
             Matmul<Row, Row, true>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);

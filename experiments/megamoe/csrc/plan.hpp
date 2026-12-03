@@ -30,7 +30,7 @@ uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t to
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
 void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub);
-void ConfigureSharedMXRouting(MegaMoeTilingData& tiling, uint32_t ub);
+void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub);
 
 struct W8A8ForwardState {
     torch::Tensor counts;

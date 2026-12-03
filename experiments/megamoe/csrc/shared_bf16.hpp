@@ -107,15 +107,20 @@ struct SharedBF16Launch {
             } else {
                 args.mxW2 = operand(h, f);
                 args.mxActivation = quantBuffer(m * f);
-                TORCH_CHECK(blocks > 0, "Shared forward requires the launch block count");
-                args.waveFlags = reinterpret_cast<uint64_t>(
-                    scratch
-                        .emplace_back(torch::empty(
-                            {static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks + (m + 255) / 256,
-                             MegaMoeImpl::INT_CACHELINE},
-                            like.options().dtype(torch::kInt32)))
-                        .data_ptr());
             }
+        }
+        if (!backward && blocks > 0) {
+            const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+            const int64_t flags = static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks;
+            args.waveFlags = reinterpret_cast<uint64_t>(
+                scratch.emplace_back(torch::empty({flags + (m + rows - 1) / rows, MegaMoeImpl::INT_CACHELINE},
+                                                  like.options().dtype(torch::kInt32))).data_ptr());
+        } else if (backward && blocks > 0) {
+            const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+            const int64_t groups = (m + rows - 1) / rows;
+            args.waveFlags = reinterpret_cast<uint64_t>(
+                scratch.emplace_back(torch::zeros({2 * groups, MegaMoeImpl::INT_CACHELINE},
+                                                  like.options().dtype(torch::kInt32))).data_ptr());
         }
     }
 };

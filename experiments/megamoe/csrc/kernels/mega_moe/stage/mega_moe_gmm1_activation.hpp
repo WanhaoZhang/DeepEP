@@ -272,8 +272,14 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
             if (vecSetSyncCom >= 2) {
                 WaitForVector(pingpongIdx);
             }
-        } else if (vecSetSyncCom != 0) {
-            WaitForVector();
+        } else {
+            if (gmmAddrInfo.gmm1UbTicket) {
+                // Announce the tile before FIX can write AIV0's input buffers.
+                WriteGmByPassDCache(gmmAddrInfo.gmm1UbTicket, ++*gmmAddrInfo.gmm1UbSequence);
+                WaitForVector();
+            } else if (vecSetSyncCom != 0) {
+                WaitForVector();
+            }
         }
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
@@ -741,10 +747,18 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
+            if (gmmAddrInfo.gmm1UbTicket) {
+                const int32_t seq = ++*gmmAddrInfo.gmm1UbSequence;
+                auto* shared = gmmAddrInfo.sharedActivation;
+                while (ReadGmByPassDCache(gmmAddrInfo.gmm1UbTicket) < static_cast<int32_t>(seq) && shared->RunTile()) {
+                }
+                // After granting FIX the buffers, only the routed epilogue may use them.
+                NotifyCube();
+            }
             WaitForCube();
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
-            NotifyCube();
+            if (!gmmAddrInfo.gmm1UbTicket) NotifyCube();
         }
     }
 }
