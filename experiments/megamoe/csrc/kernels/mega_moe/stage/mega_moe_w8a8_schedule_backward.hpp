@@ -249,8 +249,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         cubeGemm->Run(MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
                       job);
-#ifdef DEEPEP_MEGAMOE_UDMA
-        if (backward && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
+        if (backward) {
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
             // The second word in each zeroed M-block cache line counts completed dX columns.
@@ -259,62 +258,33 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             AscendC::AtomicAdd(counters + 1, int32_t(1));
             continue;
         }
-#endif
-        PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
+        PublishFlag(G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
     }
 }
 
-__aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait)
+__aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t& sequence, bool wait)
 {
     const uint32_t worker = VCore() / 2;
-#ifdef DEEPEP_MEGAMOE_UDMA
-    if (a.udmaStages & MegaMoeTransport::BackwardCombine) {
-        while (visit < a.experts) {
-            const uint32_t expert = BackwardExpert(visit);
-            const uint32_t row = sequence * 256, m = Rows(expert);
-            if (row >= m) {
-                ++visit;
-                sequence = 0;
-                continue;
-            }
-            const uint32_t rows = m - row < 256 ? m - row : 256;
-            const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
-            if (band.count) {
-                auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, sequence));
-                const int32_t columns = (a.hidden + 255) / 256;
-                while (ReadGmByPassDCache(counters + 1) < columns) {
-                    if (!wait) return false;
-                }
-                MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + band.start,
-                                                    band.count);
-                SendDxRows(Begin(expert) + row + band.start, band.count);
-            }
-            ++sequence;
-            return true;
-        }
-        return false;
-    }
-#endif
     while (visit < a.experts) {
         const uint32_t expert = BackwardExpert(visit);
-        Scheduler scheduler(Catlass::GemmCoord{Rows(expert), a.hidden, 2 * a.ffn}, Catlass::MatrixCoord{256U, 256U});
-        const uint32_t job = worker + sequence * GetBlockNum();
-        if (job >= scheduler.GetCoreLoops()) {
+        const uint32_t row = sequence * 256, m = Rows(expert);
+        if (row >= m) {
             ++visit;
             sequence = 0;
             continue;
         }
-        if (wait) {
-            WaitFlagValue(DX_SEQUENCE, expert, worker, sequence + 1);
-        } else if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(DX_SEQUENCE, expert, worker))) <=
-                   static_cast<int32_t>(sequence)) {
-            return false;
+        const uint32_t rows = m - row < 256 ? m - row : 256;
+        const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+        if (band.count) {
+            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, sequence));
+            const int32_t columns = (a.hidden + 255) / 256;
+            while (ReadGmByPassDCache(counters + 1) < columns) {
+                if (!wait) return false;
+            }
+            MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + band.start,
+                                                band.count);
+            SendDxRows(Begin(expert) + row + band.start, band.count);
         }
-        const auto coord = scheduler.GetBlockCoord(job);
-        const auto shape = scheduler.GetActualBlockShape(coord);
-        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, coord.m() * 256,
-                                            shape.m(), coord.n() * 256);
-        SendTile(expert, coord.m() * 256, coord.n() * 256, shape.m(), shape.n());
         ++sequence;
         return true;
     }
@@ -534,7 +504,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             PrepareDExpert(e);
         }
         // Try one ready unit between experts; the blocking tail resumes at the same cursor.
-        if (OwnsDxCombine()) SendNextDxTile(combineExpert, combineSequence, false);
+        if (OwnsDxCombine()) SendNextDxRowGroup(combineExpert, combineSequence, false);
     }
 }
 
@@ -586,8 +556,9 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                                 Catlass::MatrixCoord{256U, 256U});
             if (dw1Job_ < scheduler.GetCoreLoops()) {
                 if (DzStripes()) {
-                    const uint32_t stripe = WeightBlockCoord(
-                        Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() % DzStripes();
+                    const uint32_t stripe =
+                        WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() %
+                        DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
                 } else {
@@ -873,7 +844,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
         if (OwnsDxCombine()) {
-            while (SendNextDxTile(combineExpert, combineSequence, true)) {
+            while (SendNextDxRowGroup(combineExpert, combineSequence, true)) {
             }
         }
         // Each Vector lane publishes DZ_DONE in expert order. The final

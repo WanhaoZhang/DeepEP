@@ -94,7 +94,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
-             py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{})
+             py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{},
+             py::arg("udma_stages") = 0)
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
