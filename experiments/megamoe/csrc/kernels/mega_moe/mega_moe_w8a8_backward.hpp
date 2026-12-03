@@ -242,6 +242,12 @@ private:
     __aicore__ inline void TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q, uint64_t scale,
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
                                         uint32_t cols);
+    __aicore__ inline bool UsesWholeDxRows() const
+    {
+        // FlexBal MTE can return completed columns while other Cubes finish a row group.
+        return !a.balanceMap || (a.udmaStages & MegaMoeTransport::BackwardCombine);
+    }
+    __aicore__ inline void SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols);
     __aicore__ inline void SendDxRows(uint32_t start, uint32_t rows);
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
@@ -300,7 +306,12 @@ private:
     __aicore__ inline void WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
     __aicore__ inline void PrepareDExpert(uint32_t e);
+    __aicore__ inline bool SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait);
     __aicore__ inline bool SendNextDxRowGroup(uint32_t& visit, uint32_t& sequence, bool wait);
+    __aicore__ inline bool SendNextDx(uint32_t& visit, uint32_t& sequence, bool wait)
+    {
+        return UsesWholeDxRows() ? SendNextDxRowGroup(visit, sequence, wait) : SendNextDxTile(visit, sequence, wait);
+    }
     __aicore__ inline void ComputeDBTiles();
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert);

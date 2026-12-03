@@ -249,7 +249,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         cubeGemm->Run(MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
                       job);
-        if (backward) {
+        if (backward && UsesWholeDxRows()) {
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
             // The second word in each zeroed M-block cache line counts completed dX columns.
@@ -258,8 +258,37 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             AscendC::AtomicAdd(counters + 1, int32_t(1));
             continue;
         }
-        PublishFlag(G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
+        PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
     }
+}
+
+__aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait)
+{
+    const uint32_t worker = VCore() / 2;
+    while (visit < a.experts) {
+        const uint32_t expert = BackwardExpert(visit);
+        Scheduler scheduler(Catlass::GemmCoord{Rows(expert), a.hidden, 2 * a.ffn}, Catlass::MatrixCoord{256U, 256U});
+        const uint32_t job = worker + sequence * GetBlockNum();
+        if (job >= scheduler.GetCoreLoops()) {
+            ++visit;
+            sequence = 0;
+            continue;
+        }
+        if (wait) {
+            WaitFlagValue(DX_SEQUENCE, expert, worker, sequence + 1);
+        } else if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(DX_SEQUENCE, expert, worker))) <=
+                   static_cast<int32_t>(sequence)) {
+            return false;
+        }
+        const auto coord = scheduler.GetBlockCoord(job);
+        const auto shape = scheduler.GetActualBlockShape(coord);
+        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, coord.m() * 256,
+                                            shape.m(), coord.n() * 256);
+        SendTile(expert, coord.m() * 256, coord.n() * 256, shape.m(), shape.n());
+        ++sequence;
+        return true;
+    }
+    return false;
 }
 
 __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t& sequence, bool wait)
@@ -504,7 +533,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             PrepareDExpert(e);
         }
         // Try one ready unit between experts; the blocking tail resumes at the same cursor.
-        if (OwnsDxCombine()) SendNextDxRowGroup(combineExpert, combineSequence, false);
+        if (OwnsDxCombine()) SendNextDx(combineExpert, combineSequence, false);
     }
 }
 
@@ -844,7 +873,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
         if (OwnsDxCombine()) {
-            while (SendNextDxRowGroup(combineExpert, combineSequence, true)) {
+            while (SendNextDx(combineExpert, combineSequence, true)) {
             }
         }
         // Each Vector lane publishes DZ_DONE in expert order. The final

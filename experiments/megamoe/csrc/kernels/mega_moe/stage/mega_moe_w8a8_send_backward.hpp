@@ -35,6 +35,81 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t start, uint32_t rows)
     }
 }
 
+__aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols)
+{
+    if (rows == 0 || cols == 0) return;
+
+    // A 256 x 256 BF16 tile occupies 128 KiB. Routing metadata lives above
+    // the payload, so all remote stores can remain in flight together. This
+    // follows ordinary CombineTokens' stable-UB, enqueue-many-stores pattern,
+    // while preserving this training operator's per-token route addresses.
+    // The caller supplies M/N tiles <= 256. Pad UB rows for short N tails.
+    const uint32_t ubStride = (cols + 15U) / 16U * 16U;
+    const uint32_t start = Begin(e) + localRow;
+    LocalTensor<bfloat16_t> tile{TPosition::VECIN, 0, 65536};
+    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 256 * 8};
+    GlobalTensor<bfloat16_t> source;
+    GlobalTensor<int32_t> mapSource;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.packedY) + uint64_t(start) * a.hidden + col);
+    mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
+    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+    // These UB regions are reused sequentially by activation, quantization
+    // and send helpers on this AIV; protect prior readers before replacing it.
+    SyncFunc<HardEvent::MTE3_MTE2>();
+    SyncFunc<HardEvent::V_MTE2>();
+    SyncFunc<HardEvent::S_MTE2>();
+    DataCopyPad(tile, source, DataCopyExtParams{uint16_t(rows), cols * 2U, (a.hidden - cols) * 2U, 0, 0},
+                DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+    DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * a.mapStride * 4U, 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    SyncFunc<HardEvent::MTE2_S>();
+    SyncFunc<HardEvent::MTE2_MTE3>();
+
+    // Rows from one peer often visit equally spaced TopK slots. Submit each
+    // such run as a strided DMA. A peer change or an irregular stride starts
+    // a new run; the remote address of each route stays the same.
+    auto routeAt = [&](uint32_t row) __aicore__ -> uint64_t {
+        return uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
+    };
+    uint32_t row = 0;
+    while (row < rows) {
+        const uint32_t rank = maps.GetValue(row * a.mapStride);
+        const uint64_t remoteBase = reinterpret_cast<uint64_t>(Peer(rank, 0));
+        do {
+            const uint32_t first = row++;
+            const uint64_t route = routeAt(first);
+            uint32_t gap = 0;
+            if (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank) {
+                const uint64_t next = routeAt(row);
+                if (next > route) {
+                    const uint64_t step = next - route;
+                    const uint64_t gapBytes = (step * a.hidden - cols) * sizeof(bfloat16_t);
+                    if (gapBytes <= UINT32_MAX) {
+                        gap = static_cast<uint32_t>(gapBytes);
+                        ++row;
+                        uint64_t expected = next + step;
+                        while (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank &&
+                               routeAt(row) == expected) {
+                            ++row;
+                            expected += step;
+                        }
+                    }
+                }
+            }
+            GlobalTensor<bfloat16_t> target;
+            target.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(remoteBase + peer.result + (route * a.hidden + col) * 2U));
+            target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            DataCopyPad(target, tile[first * ubStride],
+                        DataCopyExtParams{static_cast<uint16_t>(row - first), cols * 2U, 0, gap, 0});
+        } while (row < rows && uint32_t(maps.GetValue(row * a.mapStride)) == rank);
+    }
+    // One completion per tile, never the old read/write/wait per token.
+    SyncFunc<HardEvent::MTE3_S>();
+}
+
 __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums)
 {
     LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 8 * 8};
