@@ -1,0 +1,1965 @@
+diff --git a/experiments/megamoe/csrc/backward.cpp b/experiments/megamoe/csrc/backward.cpp
+index 956e3beafa07cd6a1a57cb2182976fb239dff2f9..bd436100a28288e97c93fde7355252d056285e43 100644
+--- a/experiments/megamoe/csrc/backward.cpp
++++ b/experiments/megamoe/csrc/backward.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ #include <limits>
+ 
+ #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+@@ -235,8 +237,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
+     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
+     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
+-    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
+-    const std::vector<torch::Tensor>& home_weights)
++    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica)
+ {
+     using namespace MegaMoeTrainW8A8;
+     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
+@@ -330,25 +331,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+                     balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),
+                     "Invalid FlexBal gradient window");
+         TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
+-        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
++        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+         a.replica = inputAddress(*replica);
+         a.balanceMap = inputAddress(*balance_map);
+         a.balanceOffset = balance_offset;
+         a.balanceEpoch = balance_epoch;
+     }
+-    if (!home_weights.empty()) {
+-        TORCH_CHECK(balance_map && home_weights.size() == 4, "Home planes require four FlexBal dgrad tensors");
+-        check(home_weights[0], {home, h, 2 * f}, fp8, "home W1 dgrad");
+-        check(home_weights[1], {home, h, f / 32, 2}, e8m0, "home W1 dgrad scales");
+-        check(home_weights[2], {home, f, h}, fp8, "home W2 dgrad");
+-        check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
+-        for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
+-    }
+     auto dw1 = torch::empty({home, 2 * f, h}, dy.options());
+     auto dw2 = torch::empty({home, h, f}, dy.options());
+-    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && !udma_stages &&
+-                                      !recompute && n % 64 == 0;
+-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant);
++    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
+     a.shared = local.args;
+     a.rank = rank_;
+     a.world = world_;
+@@ -420,8 +411,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+     // Recompute mode retains dHp and forms the products during row reduction.
+     a.db = scratch({r, f}, torch::kBFloat16);
+     a.hp = recompute ? a.db : scratch({r, f}, torch::kBFloat16);
+-    // Expert-local feature-format dY is overwritten by dX after dW2 drains.
++    // Only the experimental MTE path keeps an independent dX tile plane.
++    // It lets dX consume ready dU rows while dY is still needed by WGrad2.
+     a.packedY = scratch({r, h}, torch::kBFloat16);
++    const char* row_pipeline = std::getenv("DEEPEP_MEGAMOE_W8A8_ROW_PIPELINE");
++    if (row_pipeline && std::strcmp(row_pipeline, "1") == 0 && balance_map && source_replay &&
++        !recompute && !dispatch_bf16 && !udma_stages && a.shared.mxDy.data) {
++        a.streamDx = scratch({r, h}, torch::kBFloat16);
++    }
+     a.dzq = scratch({r, 2 * f}, torch::kUInt8);
+     a.sz = scratch({r, 2 * f / 32}, torch::kUInt8);
+     const int64_t padded = AlignUp(r + e * 63, int64_t{64});
+diff --git a/experiments/megamoe/csrc/balance.cpp b/experiments/megamoe/csrc/balance.cpp
+index 7d19b58cfbea9de0bb919cbe3dcd1513b16aedaa..d68413d05300b517b9b1766f816bbbd706529977 100644
+--- a/experiments/megamoe/csrc/balance.cpp
++++ b/experiments/megamoe/csrc/balance.cpp
+@@ -22,10 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
+ 
+ extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
+                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
+-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit,
+-                               uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner,
+-                               int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns,
+-                               int32_t uncertainty_ns);
++                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner);
+ extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
+ 
+ namespace deepep::megamoe::bf16 {
+@@ -182,8 +179,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
+ 
+ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
+                             int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
+-                            c10::optional<torch::Tensor> probabilities, bool fixed_owner,
+-                            const std::vector<int64_t>& cost_ns)
++                            c10::optional<torch::Tensor> probabilities, bool fixed_owner)
+ {
+     CheckAlive();
+     CheckTensor(ids, 2, "logical IDs");
+@@ -209,27 +205,16 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
+                     "invalid rank route weights");
+         Record(*probabilities);
+     }
+-    std::array<int32_t, 5> costs{};
+-    if (!cost_ns.empty()) {
+-        TORCH_CHECK((cost_ns.size() == 4 || cost_ns.size() == costs.size()) && cost_ns[0] > 0 &&
+-                    !fixed_owner && signature.has_value(),
+-                    "Cost placement requires four costs, an optional uncertainty, and collective admission");
+-        for (size_t i = 0; i < cost_ns.size(); ++i) {
+-            TORCH_CHECK(cost_ns[i] >= 0 && cost_ns[i] <= INT32_MAX, "Invalid rank placement cost");
+-            costs[i] = static_cast<int32_t>(cost_ns[i]);
+-        }
+-    }
+     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
+                    Ptr(map), Ptr(work), config_.rank, ids.numel(), config_.home, capacity,
+                    config_.baseOffset + layout_.totalBytes, capture, proportional, signature.has_value(), signature.value_or(0),
+                    probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
+-                   probabilities && probabilities->scalar_type() == torch::kFloat, fixed_owner,
+-                   costs[0], costs[1], costs[2], costs[3], costs[4]);
++                   probabilities && probabilities->scalar_type() == torch::kFloat, fixed_owner);
+     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
+ }
+ 
+ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
+-                             torch::Tensor mapping, c10::optional<torch::Tensor> admission, uint64_t publication_epoch)
++                             torch::Tensor mapping, c10::optional<torch::Tensor> admission)
+ {
+     CheckAlive();
+     CheckMap(mapping);
+@@ -246,7 +231,6 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
+                 w2.numel() == int64_t(config_.home * layout_.weight2Elements) &&
+                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
+     auto cfg = config_;
+-    cfg.publicationEpoch = publication_epoch;
+     if (admission) {
+         CheckTensor(*admission, 1, "rank admission");
+         TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
+@@ -260,8 +244,7 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
+     Record(context_);
+ }
+ 
+-torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
+-                                                    c10::optional<torch::Tensor> replica_cache)
++torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push)
+ {
+     CheckAlive();
+     CheckMap(physical_to_logical);
+@@ -270,23 +253,12 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
+                     ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
+                     ready.size(3) == MegaMoeBalance::kReadyLineInts,
+                 "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
+-    if (replica_cache) {
+-        CheckTensor(*replica_cache, 4, "resident replica cache");
+-        TORCH_CHECK(!owner_push && replica_cache->device() == context_.device() &&
+-                    replica_cache->scalar_type() == torch::kInt64 &&
+-                    replica_cache->sizes() == at::IntArrayRef({2, config_.replicas, platform_.aic,
+-                                                                MegaMoeBalance::kReplicaCacheLineWords}),
+-                    "resident replica cache must be int64 [2, replica_slots, aic_workers, 8]");
+-        Record(*replica_cache);
+-    }
+     const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
+         static_cast<int64_t>(config_.baseOffset),
+         owner_push ? -static_cast<int64_t>(layout_.grad1Offset) : static_cast<int64_t>(layout_.weight1Offset),
+         static_cast<int64_t>(owner_push ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
+         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
+-        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
+-        replica_cache ? reinterpret_cast<int64_t>(replica_cache->data_ptr()) : 0,
+-        static_cast<int64_t>(layout_.publicationOffset)};
++        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic)};
+     // A device allocation may reuse storage still referenced by earlier work on
+     // this stream. Enqueue the write on that same stream and let the copy retain
+     // the pinned source until DMA completes.
+diff --git a/experiments/megamoe/csrc/balance.hpp b/experiments/megamoe/csrc/balance.hpp
+index 336785571bf255e117a7368e360060e211b11306..efd995513af78118413a293c97e74672d825cbf9 100644
+--- a/experiments/megamoe/csrc/balance.hpp
++++ b/experiments/megamoe/csrc/balance.hpp
+@@ -3,7 +3,6 @@
+ 
+ #include <cstdint>
+ #include <tuple>
+-#include <vector>
+ #include <torch/extension.h>
+ 
+ #include "host_utils.hpp"
+@@ -27,12 +26,10 @@ public:
+     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids, bool capture = false);
+     torch::Tensor rank_control(uint64_t signature, bool error);
+     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
+-                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner,
+-                   const std::vector<int64_t>& cost_ns);
++                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner);
+     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
+-                    c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0);
+-    torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false,
+-                                          c10::optional<torch::Tensor> replica_cache = c10::nullopt);
++                    c10::optional<torch::Tensor> admission);
++    torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false);
+     void close();
+     uint32_t aic_workers() const { return platform_.aic; }
+     uint64_t base_offset() const { return config_.baseOffset; }
+diff --git a/experiments/megamoe/csrc/bindings.cpp b/experiments/megamoe/csrc/bindings.cpp
+index d6c32a2750191913dfd994cd6b1fd3405b2b62d5..1df40d6c42de8e8567ac642067df1dd13c82538e 100644
+--- a/experiments/megamoe/csrc/bindings.cpp
++++ b/experiments/megamoe/csrc/bindings.cpp
+@@ -50,14 +50,11 @@ PYBIND11_MODULE(_C, module)
+         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
+         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
+              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
+-             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false,
+-             py::arg("cost_ns") = std::vector<int64_t>{})
++             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
+         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
+-             py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt,
+-             py::arg("publication_epoch") = 0)
++             py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt)
+         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
+-             py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false,
+-             py::arg("replica_cache") = c10::nullopt)
++             py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false)
+         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
+         .def("close", &BalancePlan::close);
+     using deepep::megamoe::Plan;
+@@ -126,8 +123,7 @@ PYBIND11_MODULE(_C, module)
+              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
+              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
+              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{}, py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
+-             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
+-               py::arg("home_weights") = std::vector<torch::Tensor>{});
++             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt);
+     module.attr("bf16_enabled") = true;
+     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
+                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
+diff --git a/experiments/megamoe/csrc/forward.cpp b/experiments/megamoe/csrc/forward.cpp
+index e9248b5d5fe0594d0a3112c32b66cd97944b29ca..4ca824eba03675e0c5c516dc26fc2d88a8f4ae21 100644
+--- a/experiments/megamoe/csrc/forward.cpp
++++ b/experiments/megamoe/csrc/forward.cpp
+@@ -17,7 +17,6 @@
+ #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
+ #include "torch_npu/csrc/core/npu/NPUStream.h"
+ #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
+-#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
+ #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+ #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+ #include "kernels/mega_moe/timer/ascend_timer.hpp"
+@@ -256,10 +255,10 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
+     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
+     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity)};
+     const int64_t elements = layout.Elements(!backward || !recompute);
+-    // Keep the P1 capacity for the original 40-family layout as instrumentation
+-    // adds families. Timer allocation is excluded from the performance pass.
+-    constexpr int64_t timerBudget = 272LL * 1024 * 1024 * DYNAMIC_TYPE_COUNT / 40;
+-    TORCH_CHECK(elements * 8 <= timerBudget, "W8A8 Timer exceeds its per-phase budget");
++    // Keep the total budget bounded while reserving space for the two
++    // owner-push streams at the original P1 tile capacity.
++    constexpr int64_t timerBudget = 272LL * 1024 * 1024;
++    TORCH_CHECK(elements * 8 <= timerBudget, "W8A8 Timer exceeds 272 MiB per phase");
+     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
+     const std::vector<int64_t> header{kMagic,
+                                       backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
+@@ -386,7 +385,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
+     if (flags) staging.narrow(0, 0, flags).zero_();
+ #endif
+     if (replica) {
+-        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
++        check(*replica, {8}, torch::kInt64, "FlexBal replica descriptor");
+         inputs.RecordIfForeign(*replica);
+     }
+     auto launch = &mega_moe_w8a8_training_forward_do;
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp
+index 4028c889669a42fbfd81b8b32269cc83d12da37c..2c5c5bc6e11c1641b96bedbbfe07a3407694fb4e 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp
+@@ -17,8 +17,7 @@ constexpr uint32_t kMaxHomeExperts = 32;
+ constexpr uint32_t kMaxReplicaSlots = 32;
+ constexpr uint32_t kMaxVectorCores = 256;
+ constexpr uint32_t kReadyLineInts = 16;
+-constexpr uint32_t kForwardDescriptorWords = 10;
+-constexpr uint32_t kReplicaCacheLineWords = 8;
++constexpr uint32_t kForwardDescriptorWords = 8;
+ constexpr uint32_t kCopyElements = 4096;
+ 
+ // Serial-number comparison, including UINT32_MAX -> 0. Every rank executes
+@@ -52,7 +51,7 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
+ struct WindowLayout {
+     uint64_t counterOffset;
+     uint64_t epochOffset, activeOffset, tileReadyOffset;
+-    uint64_t publicationOffset, controlBytes;
++    uint64_t controlBytes;
+     uint64_t weight1Offset, weight2Offset, grad1Offset, grad2Offset;
+     uint64_t weight1Elements, weight2Elements;
+     uint64_t totalBytes;
+@@ -63,9 +62,8 @@ struct WindowLayout {
+           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
+           activeOffset(epochOffset + (replicas ? 64 : 0)),
+           tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
+-          publicationOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
+-                            (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
+-          controlBytes(Align(publicationOffset + 64)),
++          controlBytes(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
++                      (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
+           weight1Offset(controlBytes),
+           weight2Offset(weight1Offset + Align(uint64_t(home) * 2 * ffn * hidden * 2)),
+           grad1Offset(weight2Offset + Align(uint64_t(home) * hidden * ffn * 2)),
+@@ -77,7 +75,7 @@ struct WindowLayout {
+     }
+ };
+ 
+-// Forward descriptor is an int64 tensor so the Python/C++/device ABI does
++// Forward descriptor is an int64[8] tensor so the Python/C++/device ABI does
+ // not depend on packed struct alignment. ready uses [2, physical, aic, 16]
+ // int32 words; the first word in each 64-byte producer line is its ready bit.
+ enum ForwardDescriptorWord : uint32_t {
+@@ -89,15 +87,12 @@ enum ForwardDescriptorWord : uint32_t {
+     kHomeExperts = 5,
+     kPhysicalExperts = 6,
+     kAicWorkers = 7,
+-    kReplicaCache = 8,
+-    kPublicationOffset = 9,
+ };
+ 
+ struct KernelConfig {
+     uint64_t baseOffset;
+     uint32_t rank, world, hidden, ffn, home, replicas;
+     uint64_t admission{};
+-    uint64_t publicationEpoch{};
+ };
+ 
+ }  // namespace MegaMoeBalance
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
+index 7bdfe5821d652a835e43533e4cf769467221404e..6027c2d4c99d6f5d7a55c411bc86ceaa8b6f9ad6 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
+@@ -251,14 +251,14 @@ struct GradientTiles {
+     }
+ 
+     __aicore__ inline void DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
+-                                      MegaMoeTrainTimerDevice* timer) const
++                                      MegaMoeTrainTimerDevice* timer, uint32_t budget = UINT32_MAX) const
+     {
+         const auto& table = drain.table;
+         const auto epoch = drain.epoch;
+         const uint32_t count = drain.count;
+         auto& pending = drain.pending;
+         auto& next = drain.next;
+-        while (pending != 0) {
++        while (pending != 0 && budget != 0) {
+             bool progressed = false;
+             for (uint32_t scan = 0; scan < count; ++scan) {
+                 const uint32_t index = (next + scan) % count;
+@@ -284,6 +284,7 @@ struct GradientTiles {
+                     }
+                     if (q.head >= q.limit) --pending;
+                     next = (index + 1) % count;
++                    --budget;
+                     progressed = true;
+                     break;
+                 }
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp
+index ebede81fc310a109587287285345ea9445d4846e..e0c3633520de1cc9ff3ac12b8ef11a17e74165a1 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp
+@@ -14,7 +14,6 @@ struct SharedBF16Args {
+     uint32_t m, h, f, recompute;
+     float limit;
+     uint32_t useRoutedQuantizedX;
+-    uint32_t quantizeBackwardTokens;
+     SharedMXPair mxX, mxW1, mxW2, mxActivation;
+     SharedMXPair mxDy, mxW1T, mxW2T, mxXToken, mxDyToken;
+     SharedMXPair mxDz, mxDzToken, mxActivationToken;
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp
+index d88d3f26a22167f27c3f41002a629a688d803ba7..2bf989636da36c920caa38910311f2df16ecafb7 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp
+@@ -16,7 +16,7 @@ struct TrainParams {
+     uint64_t w1, s1, w2, s2, w1b, s1b, w2b, s2b;
+     uint64_t xq, sx, gate, up, gateq, sqg, upq, squ, gateHigh, upLow, upHigh;
+     uint64_t bq, sb, packedY, dq, sd, db, dz, hp, dzq, sz, replayRows, deff;
+-    uint64_t dpOutput, dw1, dw2;
++    uint64_t dpOutput, dw1, dw2, streamDx;
+     uint64_t xt, sxt, dt, sdt, zt, szt, bt, sbt;
+     uint32_t mapStride;  // Number of int32 fields in each saved route record.
+     uint32_t ranksPerNode;
+@@ -24,10 +24,9 @@ struct TrainParams {
+     uint32_t udmaStages;
+     uint64_t pipeline;
+     uint64_t balanceMap, balanceOffset, balanceEpoch, replica;
+-    uint64_t homeWeights[4]; // W1.T, its scales, W2.T, its scales.
+     MegaMoeImpl::SharedBF16Args shared;
+ };
+-static_assert(sizeof(TrainParams) == 552 + sizeof(MegaMoeImpl::SharedBF16Args),
++static_assert(sizeof(TrainParams) == 528 + sizeof(MegaMoeImpl::SharedBF16Args),
+               "Host/device training ABI size mismatch");
+ 
+ struct PeerLayout {
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/moonep_cost_placement.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/moonep_cost_placement.hpp
+deleted file mode 100644
+index 81bae5e0510f6403b2f6bbedb07aec4ad6975637..0000000000000000000000000000000000000000
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/moonep_cost_placement.hpp
++++ /dev/null
+@@ -1,123 +0,0 @@
+-// Copyright (c) 2026, FlexBal contributors
+-#pragma once
+-
+-#include "mega_moe_balance_layout.hpp"
+-
+-namespace MegaMoeBalance {
+-
+-constexpr int kCostRanks = kMaxWorld;
+-constexpr int kCostMaxMoves = kMaxWorld * kMaxHomeExperts;
+-
+-struct RankPlacementCost {
+-    int32_t rowNs;
+-    int32_t ownerReplicaNs;
+-    int32_t workerReplicaNs;
+-    int32_t activeNs;
+-    int32_t uncertaintyNs = 0;
+-};
+-
+-struct PlacementMove {
+-    int32_t expert;
+-    int32_t worker;
+-    int32_t rows;
+-};
+-
+-#if defined(__NPU_DEVICE__)
+-#define COST_INLINE __aicore__ inline
+-#else
+-#define COST_INLINE inline
+-#endif
+-
+-COST_INLINE int64_t CostAlignedRows(int32_t rows)
+-{
+-    return (int64_t(rows) + 63) & ~int64_t(63);
+-}
+-
+-COST_INLINE int64_t PlacementTime(const int32_t* loads, const int64_t* padded, const int32_t* sends,
+-                                  const int32_t* accepts, int32_t capacity, RankPlacementCost cost,
+-                                  bool active)
+-{
+-    int64_t completion = 0;
+-    for (int r = 0; r < kCostRanks; ++r) {
+-        if (loads[r] > capacity) return -1;
+-        const int64_t time = padded[r] * cost.rowNs + int64_t(sends[r]) * cost.ownerReplicaNs +
+-                             int64_t(accepts[r]) * cost.workerReplicaNs;
+-        if (time > completion) completion = time;
+-    }
+-    return completion + (active ? cost.activeNs : 0);
+-}
+-
+-// Search nested candidate placements between fixed home and balanced loads.
+-// Each move transfers one expert segment into a fresh replica slot. Counts is
+-// scratch owned by the caller. A negative result leaves admission to MoonEP.
+-COST_INLINE int32_t ChoosePlacementMoves(int32_t* counts, int32_t home, int32_t capacity,
+-                                         RankPlacementCost cost, PlacementMove* moves)
+-{
+-    if (home < 1 || home > int32_t(kMaxHomeExperts)) return -1;
+-    int32_t loads[kCostRanks]{};
+-    int64_t padded[kCostRanks]{};
+-    int32_t sends[kCostRanks]{};
+-    int32_t accepts[kCostRanks]{};
+-    int64_t total = 0;
+-    for (int rank = 0; rank < kCostRanks; ++rank) {
+-        for (int slot = 0; slot < home; ++slot) {
+-            const int32_t rows = counts[rank * home + slot];
+-            loads[rank] += rows;
+-            padded[rank] += CostAlignedRows(rows);
+-        }
+-        total += loads[rank];
+-    }
+-    const int32_t target = (total + kCostRanks - 1) / kCostRanks;
+-    if (target > capacity) return -1;
+-    int64_t bestTime = PlacementTime(loads, padded, sends, accepts, capacity, cost, false);
+-    int32_t best = bestTime >= 0 ? 0 : -1;
+-    int64_t balancedTime = bestTime;
+-    int32_t balanced = best;
+-
+-    for (int i = 0; i < kCostRanks * home; ++i) {
+-        int owner = 0;
+-        int worker = -1;
+-        for (int r = 0; r < kCostRanks; ++r) {
+-            if (loads[r] > loads[owner]) owner = r;
+-            if (loads[r] < target && accepts[r] < home && (worker < 0 || loads[r] < loads[worker])) worker = r;
+-        }
+-        if (worker < 0 || loads[owner] <= target) break;
+-
+-        int expert = owner * home;
+-        for (int e = expert + 1; e < (owner + 1) * home; ++e) {
+-            if (counts[e] > counts[expert]) expert = e;
+-        }
+-        const int32_t previous = counts[expert];
+-        int32_t rows = loads[owner] - target;
+-        const int32_t room = target - loads[worker];
+-        if (rows > room) rows = room;
+-        if (rows > previous) rows = previous;
+-        if (rows <= 0) break;
+-
+-        counts[expert] -= rows;
+-        loads[owner] -= rows;
+-        loads[worker] += rows;
+-        padded[owner] += CostAlignedRows(previous - rows) - CostAlignedRows(previous);
+-        padded[worker] += CostAlignedRows(rows);
+-        ++sends[owner];
+-        ++accepts[worker];
+-        moves[i] = {expert, worker, rows};
+-
+-        const int64_t time = PlacementTime(loads, padded, sends, accepts, capacity, cost, true);
+-        if (time >= 0) {
+-            balancedTime = time;
+-            balanced = i + 1;
+-            if (bestTime < 0 || time < bestTime) {
+-                bestTime = time;
+-                best = i + 1;
+-            }
+-        }
+-    }
+-    // Once the replica path is profitable, retain the most balanced plan
+-    // when the expected benefit of stopping earlier is below model resolution.
+-    if (cost.uncertaintyNs > 0 && best > 0 && balancedTime - bestTime <= cost.uncertaintyNs) return balanced;
+-    return best;
+-}
+-
+-#undef COST_INLINE
+-}  // namespace MegaMoeBalance
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/w8a8_replica.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/w8a8_replica.hpp
+index 6aec8beb07ecceffc262a99d9b5fa46021f4b4e7..5561ea3b55c1c53340e1c68da760e34302b1cffd 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/w8a8_replica.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/w8a8_replica.hpp
+@@ -24,6 +24,14 @@ struct MxReplica {
+     {
+         return desc && slot >= desc[kHomeExperts];
+     }
++    __aicore__ inline bool Ready(uint32_t matrix, uint32_t slot, uint32_t stripes) const
++    {
++        if (!IsReplicaSlot(slot)) return true;
++        for (uint32_t w = 0; w < desc[kAicWorkers]; ++w) {
++            if (ReadGmByPassDCache(Line(matrix, slot, w)) < int32_t(stripes)) return false;
++        }
++        return true;
++    }
+     __aicore__ inline void Wait(uint32_t matrix, uint32_t slot, uint32_t stripes) const
+     {
+         if (!IsReplicaSlot(slot)) return;
+@@ -140,7 +148,6 @@ struct MxReplica {
+         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
+         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
+         auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
+-        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
+         for (uint32_t slot = home; slot < slots; ++slot) {
+             const int expert = ReadGmByPassDCache(map + rank * slots + slot);
+             if (expert < 0) continue;
+@@ -159,30 +166,7 @@ struct MxReplica {
+                                  + uint64_t(expert % home) * plane * 2;
+                 const auto data = (m ? w2 : w1) + slot * plane;
+                 const auto scale = (m ? s2 : s1) + slot * plane / 32;
+-                const uint32_t end = rows < limitRow ? rows : limitRow;
+-                uint32_t row = firstRow;
+-                uint64_t epoch = 0, key = 0;
+-                uint32_t prefix = 0;
+-                __gm__ uint64_t* resident = nullptr;
+-                if (cache && row < end) {
+-                    resident = cache + ((m * (slots - home) + slot - home) * workers + worker) *
+-                                           kReplicaCacheLineWords;
+-                    auto* sourceEpoch = reinterpret_cast<__gm__ uint64_t*>(
+-                        windows[expert / home] + base + desc[kPublicationOffset]);
+-                    epoch = ReadGmByPassDCache(sourceEpoch);
+-                    key = (uint64_t(expert) << 32) | (uint64_t(backward) << 31) | transferBytes;
+-                    if (epoch && ReadGmByPassDCache(resident) == epoch && ReadGmByPassDCache(resident + 1) == key) {
+-                        prefix = static_cast<uint32_t>(ReadGmByPassDCache(resident + 2));
+-                    } else {
+-                        WriteGmByPassDCache(resident, uint64_t(0));
+-                    }
+-                    if (prefix > row) {
+-                        row = prefix < end ? prefix : end;
+-                        DataSyncBarrier<MemDsbT::ALL>();
+-                        WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256));
+-                    }
+-                }
+-                for (; row < end; row += 256) {
++                for (uint32_t row = firstRow; row < rows && row < limitRow; row += 256) {
+                     if (pushed) {
+                         while (ReadGmByPassDCache(InboxLine(src, plane, worker)) < int32_t(row / 256 + 1)) {}
+                         DataSyncBarrier<MemDsbT::ALL>();
+@@ -200,11 +184,6 @@ struct MxReplica {
+                     DataSyncBarrier<MemDsbT::ALL>();
+                     WriteGmByPassDCache(Line(m, slot, worker), int32_t(row / 256 + 1));
+                 }
+-                if (resident && epoch && end > prefix && firstRow <= prefix) {
+-                    WriteGmByPassDCache(resident + 1, key);
+-                    WriteGmByPassDCache(resident + 2, uint64_t(end));
+-                    WriteGmByPassDCache(resident, epoch);
+-                }
+             }
+         }
+     }
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_balance.cpp b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_balance.cpp
+index f97adbbfe84c7a5151d825e1e61f3adc168675bc..95a52e79684165df699ab9e12ef2bf766c4a6494 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_balance.cpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_balance.cpp
+@@ -87,38 +87,20 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
+         TBuf<TPosition::VECCALC> b;
+         pipe.InitBuffer(b, kCopyElements * 2);
+         auto scratch = b.Get<bfloat16_t>();
+-        const uint32_t slots = cfg.home + cfg.replicas;
+-        // Read the immutable placement table once per lane before scanning
+-        // replica slots. Hot publication still needs the map and both fences.
+-        static_assert(kMaxWorld * 2 * kMaxHomeExperts * sizeof(int32_t) <= kCopyElements * sizeof(bfloat16_t));
+-        auto map = scratch.ReinterpretCast<int32_t>();
+-        GlobalTensor<int32_t> sourceMap;
+-        sourceMap.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mapping));
+-        sourceMap.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+-        const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
+-        DataCopyPad(map, sourceMap, DataCopyExtParams{1, mapBytes, 0, 0, 0},
+-                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+-
++        // Every lane sees the same map. Publish each selected owner plane once even
++        // when several destinations pull it. Other ranks take both fences as usual.
+         uint32_t selected = 0;
++        auto* map = reinterpret_cast<__gm__ int32_t*>(mapping);
++        const uint32_t slots = cfg.home + cfg.replicas;
+         for (uint32_t peer = 0; peer < cfg.world; ++peer) {
+             for (uint32_t slot = cfg.home; slot < slots; ++slot) {
+-                const int32_t expert = map.GetValue(peer * slots + slot);
++                const int32_t expert = ReadGmByPassDCache(map + peer * slots + slot);
+                 const int32_t local = expert - static_cast<int32_t>(cfg.rank * cfg.home);
+                 if (local >= 0 && local < static_cast<int32_t>(cfg.home)) selected |= 1U << local;
+             }
+         }
+-        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+-        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+-        auto* publication = reinterpret_cast<__gm__ uint64_t*>(regions[cfg.rank] + layout.publicationOffset);
+-        uint32_t resident = 0;
+-        if (cfg.publicationEpoch && ReadGmByPassDCache(publication) == cfg.publicationEpoch) {
+-            resident = static_cast<uint32_t>(ReadGmByPassDCache(publication + 1));
+-        }
+-        const uint32_t missing = selected & ~resident;
+         for (uint32_t expert = 0; expert < cfg.home; ++expert) {
+-            if (!(missing & (1U << expert))) continue;
++            if (!(selected & (1U << expert))) continue;
+             const auto publish = [&](GM_ADDR data, GM_ADDR scales, uint64_t plane, uint64_t offset) __aicore__ {
+                 const uint64_t begin = expert * plane;
+                 GM_ADDR target = regions[cfg.rank] + offset + begin * 2;
+@@ -128,14 +110,6 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
+             publish(first, output1, layout.weight1Elements, layout.weight1Offset);
+             publish(second, output2, layout.weight2Elements, layout.weight2Offset);
+         }
+-        // Join local copiers before publishing the new epoch. The existing
+-        // rank barrier makes both the payload and the epoch visible to peers.
+-        PipeBarrier<PIPE_ALL>();
+-        SyncAll<true>();
+-        if (lane == 0) {
+-            WriteGmByPassDCache(publication + 1, uint64_t(resident | selected));
+-            WriteGmByPassDCache(publication, cfg.publicationEpoch);
+-        }
+         barrier();
+         PipeBarrier<PIPE_ALL>();
+         pipe.Destroy();
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp
+index d6836c3458defc151ab71f3a0cd4e6eed451c828..b2b4bd587db39f58d71c044172c8ba85ffff13d7 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_w8a8_backward.hpp
+@@ -81,11 +81,6 @@ private:
+     MegaMoeBalance::GradientTiles gradientTiles_;
+     MegaMoeBalance::MxReplica replica_;
+ 
+-    __aicore__ inline uint64_t DgradPlane(uint32_t expert, uint32_t plane, uint64_t execution) const
+-    {
+-        return a.homeWeights[plane] && expert < a.experts / 2 ? a.homeWeights[plane] : execution;
+-    }
+-
+     __aicore__ inline GM_ADDR GradientOutput(uint32_t expert, uint32_t matrix) const
+     {
+         if (a.balanceMap && expert >= a.experts / 2) return gradientTiles_.Partial(a.rank, expert, matrix);
+@@ -149,11 +144,6 @@ private:
+     {
+         return GetBlockNum() * 2;
+     }
+-    __aicore__ inline bool UsesBackwardUdma() const
+-    {
+-        return a.udmaStages & (MegaMoeTransport::BackwardRedispatch | MegaMoeTransport::BackwardDispatch |
+-                               MegaMoeTransport::BackwardCombine);
+-    }
+     __aicore__ inline bool OwnsDxCombine() const
+     {
+ #ifdef DEEPEP_MEGAMOE_UDMA
+@@ -191,6 +181,10 @@ private:
+     {
+         return a.packedY + uint64_t(Begin(e)) * a.hidden * 2;
+     }
++    __aicore__ inline uint64_t DxData() const
++    {
++        return a.streamDx ? a.streamDx : a.packedY;
++    }
+     __aicore__ inline uint64_t DqScale(uint32_t e) const
+     {
+         return DqData(e) + uint64_t(Rows(e)) * a.hidden;
+@@ -246,7 +240,7 @@ private:
+ #ifdef DEEPEP_MEGAMOE_UDMA
+     __aicore__ inline void SendDxRows(uint32_t start, uint32_t rows);
+ #endif
+-    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
++    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t first, uint32_t end);
+     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
+     __aicore__ inline uint32_t RowFlagCount() const
+     {
+@@ -283,6 +277,13 @@ private:
+     __aicore__ inline void RecomputeGateUp();
+     __aicore__ inline void ComputeOutputTiles(bool backward);
+     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
++    __aicore__ inline bool RunReadyDx(uint32_t e, bool wait);
++    __aicore__ inline bool GradientRowsReady(uint32_t e, uint32_t row, uint32_t rows, bool wait);
++    struct ReturnCursor {
++        uint32_t dxExpert = 0, dxSequence = 0, dpExpert = 0, dpTile = 0;
++    };
++    __aicore__ inline bool SendNextDpBlock(ReturnCursor& cursor, bool wait);
++    uint32_t dxSteps_[2 * MegaMoeBalance::kMaxHomeExperts]{};
+     // FlexBal stores replicas in the second half. Visit that half first on
+     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
+     uint32_t firstBackwardExpert_ = 0;
+@@ -291,10 +292,6 @@ private:
+         const uint32_t e = firstBackwardExpert_ + visit;
+         return e < a.experts ? e : e - a.experts;
+     }
+-    bool borrowShared_ = false;
+-    uint32_t sharedGradientJob_ = 0, sharedProducersReady_ = 0;
+-    __aicore__ inline bool CanBorrowSharedGradient();
+-    __aicore__ inline void RunSharedGradient();
+     uint32_t dw2DonorVisit_ = 0;
+     uint32_t dw2Job_ = 0;
+     uint32_t dw2Producers_ = 0;
+@@ -305,8 +302,8 @@ private:
+     __aicore__ inline void PrepareDExpert(uint32_t e);
+     __aicore__ inline bool SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait);
+     __aicore__ inline void ComputeDBTiles();
+-    __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
+-                                                bool replayPerExpert);
++    __aicore__ inline void ConsumeGradientTiles(ReturnCursor& cursor, bool replayPerExpert,
++                                                MegaMoeBalance::GradientTiles::OwnerDrain* drain);
+     __aicore__ inline void ComputeWgrad();
+     __aicore__ inline void BackwardPipeline();
+ };
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp
+index 2fa9adddbd542d7f9747fb074a5dd4ecd4695557..ca8adde73b2554d1ef5d05a565db36e9c7a1e405 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w8.hpp
+@@ -1131,15 +1131,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
+         }
+     }
+ #endif
+-    bool stagedW2 = false;
+-    uint32_t nextW2Row = 0;
+     if constexpr (g_coreType == AIV) {
+-        if (replica_.desc && GetSubBlockIdx() == 0U) {
+-            stagedW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+-                       sharedMX_ && !params_.tilingData->udmaStages && !replica_.OwnerPush() &&
+-                       params_.workspaceInfo.savedRoutesPtr != nullptr;
+-            if (!stagedW2) PullForwardReplica(1);
+-        }
++        if (replica_.desc && GetSubBlockIdx() == 0U) PullForwardReplica(1);
+     }
+     MegaMoeSharedBF16::ActivationCursor activation{sharedMX_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
+     GMMAddrInfo gmm1AddrInfo{};
+@@ -1231,20 +1224,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
+         BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
+         ExpertTokenPosition waveEndPosition =
+             ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
+-        if constexpr (g_coreType == AIV && TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
+-            if (stagedW2 && nextW2Row < k_) {
+-                // Each GMM1 epilogue has returned its UB scratch. Feed home
+-                // activation first, then fetch a few W2 stripes between waves.
+-                // Complete the prefix before any wave containing a replica
+-                // can enter GMM2. GMM1 only consumes W1, even on replica slots.
+-                const bool reachesReplica = waveEndPosition.expertIdx >=
+-                    static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+-                constexpr uint32_t rowsPerWave = 4 * 256;
+-                const uint32_t limit = reachesReplica || k_ - nextW2Row < rowsPerWave ? k_ : nextW2Row + rowsPerWave;
+-                PullForwardReplica(1, nextW2Row, limit);
+-                nextW2Row = limit;
+-            }
+-        }
+         if constexpr (g_coreType == AIV) {
+             if (GetSubBlockIdx() == 1U) {
+                 waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition, wave);
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.cpp b/experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.cpp
+index e1e334a7df305c34758df38be4a4c5d0a0a145a5..49fc1274ef7aae540d09bc6f8f3410151df5cbd1 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.cpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.cpp
+@@ -6,7 +6,6 @@
+ #include "version/asc_devkit_version.h"
+ #endif
+ #include "basic_api/kernel_basic_intf.h"
+-#include "common/moonep_cost_placement.hpp"
+ #include "common/moonep_rank_layout.hpp"
+ #if defined(__NPU_DEVICE__)
+ #include "mc2_common/mc2_moe_context.hpp"
+@@ -795,8 +794,7 @@ extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_
+ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
+     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
+     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
+-    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner,
+-    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns, int32_t uncertainty_ns) {
++    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner) {
+ #if defined(__NPU_DEVICE__)
+ #ifdef DEEPEP_MEGAMOE_TIMER
+     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
+@@ -1181,37 +1179,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+         // the balance planner can reuse UB from offset 0 with a semantic name.
+         AscendC::LocalTensor<int32_t> balance_ub =
+             resource.ubBuf.template GetBufferByByte<int32_t>(0);
+-        int32_t cost_move_count = -1;
+-        if (row_ns > 0 && !fixed_owner) {
+-            // One DMA reads the home-expert block of each destination row.
+-            const int32_t stride = ((epn + 7) / 8) * 8;
+-            AscendC::DataCopyExtParams copy_params(R, epn * kInt32Bytes, E * kInt32Bytes, 0, 0);
+-            AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+-            AscendC::DataCopyPad(balance_ub, alloc_gm[0], copy_params, pad_params);
+-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+-            int32_t counts[MegaMoeBalance::kCostMaxMoves];
+-            MegaMoeBalance::PlacementMove moves[MegaMoeBalance::kCostMaxMoves];
+-            for (int32_t owner = 0; owner < R; ++owner) {
+-                for (int32_t slot = 0; slot < epn; ++slot) {
+-                    counts[owner * epn + slot] = balance_ub.GetValue(owner * stride + slot);
+-                }
+-            }
+-            const MegaMoeBalance::RankPlacementCost cost{row_ns, owner_replica_ns, worker_replica_ns, active_ns,
+-                                                        uncertainty_ns};
+-            cost_move_count = MegaMoeBalance::ChoosePlacementMoves(counts, epn, capacity, cost, moves);
+-            if (cost_move_count >= 0) {
+-                // The slots workspace is unused until allocation joins. The
+-                // diagonal of the rank quota table is unused by MoonEP.
+-                for (int32_t i = 0; i < cost_move_count; ++i) {
+-                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i, moves[i].expert);
+-                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i + 1, moves[i].worker);
+-                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i + 2, moves[i].rows);
+-                }
+-                AscendC::WriteGmByPassDCache(z_gm.GetPhyAddr(0), -1 - cost_move_count);
+-            }
+-        }
+-        if (cost_move_count < 0) {
++        {
+             AscendC::DataCopyExtParams copy_params(
+                 1,
+                 static_cast<uint32_t>(R * kInt32Bytes),
+@@ -1224,7 +1192,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+         }
+ 
+-        for (int32_t iter = 0; cost_move_count < 0 && iter < R * R; ++iter) {
++        for (int32_t iter = 0; iter < R * R; ++iter) {
+             int32_t surplus_rank = 0;
+             int32_t deficit_rank = 0;
+             int32_t max_balance = balance_ub.GetValue(0);
+@@ -1260,7 +1228,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+     RANK_STAMP(QUOTA_JOIN);
+ 
+     {
+-        const int32_t cost_moves = row_ns > 0 ? -1 - AscendC::ReadGmByPassDCache(z_gm.GetPhyAddr(0)) : -1;
+         const int32_t s_alloc_row_bytes = ((epn * kInt32Bytes + 31) / 32) * 32;
+         const int32_t s_alloc_row_elems = s_alloc_row_bytes / kInt32Bytes;
+         const int32_t s_alloc_elems = s_alloc_row_elems * R;
+@@ -1296,17 +1263,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+             }
+ 
+-            if (cost_moves >= 0) {
+-                for (int32_t i = 0; i < cost_moves; ++i) {
+-                    const int32_t slot = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i) - expert_base;
+-                    if (slot < 0 || slot >= epn) continue;
+-                    const int32_t worker = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i + 1);
+-                    const int32_t rows = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i + 2);
+-                    const int32_t local = owner_row_offset + slot;
+-                    s_alloc_ub.SetValue(local, s_alloc_ub.GetValue(local) - rows);
+-                    s_alloc_ub.SetValue(worker * s_alloc_row_elems + slot, rows);
+-                }
+-            } else {
++            {
+                 AscendC::PipeBarrier<PIPE_ALL>();
+                 AscendC::DataCopyExtParams copy_params(
+                     1,
+@@ -1324,7 +1281,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+             // disjoint alloc_gm columns.  Inside one owner, follow MoonEP's
+             // greedy policy: largest remaining destination quota first, then
+             // largest remaining local expert segment.
+-            for (int32_t iter = 0; cost_moves < 0 && iter < R + epn; ++iter) {
++            for (int32_t iter = 0; iter < R + epn; ++iter) {
+                 int32_t target_rank = 0;
+                 int32_t max_quota = quota_ub.GetValue(0);
+                 for (int32_t r = 1; r < R; ++r) {
+@@ -2093,9 +2050,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
+ extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
+     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
+     uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
+-    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner,
+-    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns, int32_t uncertainty_ns) {
+-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity,
+-        offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner,
+-        row_ns, owner_replica_ns, worker_replica_ns, active_ns, uncertainty_ns);
++    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner) {
++    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner);
+ }
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp
+index e2aacfac86ca5c6db9eff0f688f64456cebdf824..b4ff3f038ee0f7db098c0eae1f07c1abaa3548de 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_shared_bf16.hpp
+@@ -301,34 +301,20 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
+     Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+ }
+ 
+-constexpr uint32_t kSharedMxGradientJobs = 5;
+-
+-__aicore__ inline void BackwardMxProjection(const SharedBF16Args& s, MegaMoeTrainW8A8::KernelGemm& gemm,
+-                                             uint32_t job)
+-{
+-    const uint32_t pad = (s.m + 63) / 64 * 64;
+-    if (job == 0) {
+-        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad);
+-        return;
+-    }
+-    const uint32_t plane = (job - 1) / 2;
+-    const uint64_t size = uint64_t(plane) * s.h * s.f;
+-    if (job % 2) {
+-        MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(plane) * s.f * pad), s.mxXToken,
+-                 s.dw1 + size * 2, s.f, s.h, pad);
+-    } else {
+-        MXMatmul(gemm, Offset(s.mxDz, uint64_t(plane) * s.m * s.f), Offset(s.mxW1T, size),
+-                 plane ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+-    }
+-}
+-
+ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
+                                          MegaMoeTrainTimerDevice* capture)
+ {
+     if (s.mxDy.data) {
+         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
+         MegaMoeTrainW8A8::KernelGemm gemm(resource);
+-        for (uint32_t job = 0; job < kSharedMxGradientJobs; ++job) BackwardMxProjection(s, gemm, job);
++        const uint32_t pad = (s.m + 63) / 64 * 64;
++        MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad);
++        for (uint32_t i = 0; i < 2; ++i) {
++            uint64_t wf = uint64_t(i) * s.h * s.f;
++            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * 2, s.f, s.h, pad);
++            MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate, s.m,
++                     s.h, s.f);
++        }
+         return;
+     }
+     {
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
+index bcabdc15723e2353d6c4d38a53547a6dee37bee5..7ee0a234b6a7dfff1c04a0fd9cdace8753e1c50e 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
+@@ -235,13 +235,17 @@ __aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
+ 
+ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e)
+ {
++    if (backward && a.streamDx) {
++        while (RunReadyDx(e, true)) {}
++        return;
++    }
+     WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());
+     const uint32_t m = Rows(e), start = Begin(e), k = backward ? 2 * a.ffn : a.ffn;
+     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
+     const uint64_t qa = (backward ? a.dzq : a.bq) + uint64_t(start) * k;
+     const uint64_t sa = (backward ? a.sz : a.sb) + uint64_t(start) * (k / 32);
+-    const uint64_t qb = (backward ? DgradPlane(e, 0, a.w1b) : a.w2) + uint64_t(e) * a.hidden * k;
+-    const uint64_t sb = (backward ? DgradPlane(e, 1, a.s1b) : a.s2) + uint64_t(e) * a.hidden * (k / 32);
++    const uint64_t qb = (backward ? a.w1b : a.w2) + uint64_t(e) * a.hidden * k;
++    const uint64_t sb = (backward ? a.s1b : a.s2) + uint64_t(e) * a.hidden * (k / 32);
+     Scheduler scheduler(Catlass::GemmCoord{m, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
+     uint32_t sequence = 0;
+     for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
+@@ -264,6 +268,69 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
+     }
+ }
+ 
++__aicore__ inline bool FusedTrain::GradientRowsReady(uint32_t e, uint32_t row, uint32_t rows, bool wait)
++{
++    // Word 0 is dY dispatch, and word 1 belongs to UDMA dX.
++    auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / 256)) + 2;
++    const int32_t elements = rows * ((a.ffn + 255) / 256);
++    while (ReadGmByPassDCache(ready) < elements) {
++        if (!wait) return false;
++    }
++    DataSyncBarrier<MemDsbT::ALL>();
++    return true;
++}
++
++__aicore__ inline bool FusedTrain::RunReadyDx(uint32_t e, bool wait)
++{
++    const uint32_t rows = Rows(e), k = 2 * a.ffn;
++    Scheduler scheduler(Catlass::GemmCoord{rows, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
++    uint32_t& sequence = dxSteps_[e];
++    const uint32_t job = GetBlockIdx() + sequence * GetBlockNum();
++    if (job >= scheduler.GetCoreLoops()) return false;
++    const auto coord = scheduler.GetBlockCoord(job), shape = scheduler.GetActualBlockShape(coord);
++    if (!GradientRowsReady(e, coord.m() * 256, shape.m(), wait)) return false;
++    if (wait) {
++        replica_.Wait(0, e, coord.n() + 1);
++    } else {
++        if (!replica_.Ready(0, e, coord.n() + 1)) return false;
++        DataSyncBarrier<MemDsbT::ALL>();
++    }
++    const uint32_t first = Begin(e);
++    const uint64_t width = a.hidden;
++    MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, coord.m() * 256, shape.m(),
++                                        coord.n() * 256, 256, k, shape.n());
++    cubeGemm->Run(MakeParams(Addr(a.dzq + uint64_t(first) * k), Addr(a.w1b + e * width * k),
++                             Addr(a.sz + uint64_t(first) * (k / 32)), Addr(a.s1b + e * width * (k / 32)),
++                             Addr(DxData() + first * width * 2), rows, a.hidden, k), job);
++    PublishFlag(DX_SEQUENCE, e, GetBlockIdx(), ++sequence);
++    return true;
++}
++
++__aicore__ inline bool FusedTrain::SendNextDpBlock(ReturnCursor& cursor, bool wait)
++{
++    constexpr uint32_t kDpRows = 1024;
++    while (cursor.dpExpert < a.experts) {
++        const uint32_t expert = BackwardExpert(cursor.dpExpert);
++        const uint32_t row = cursor.dpTile * kDpRows, m = Rows(expert);
++        if (row >= m) {
++            ++cursor.dpExpert;
++            cursor.dpTile = 0;
++            continue;
++        }
++        const uint32_t rows = m - row < kDpRows ? m - row : kDpRows;
++        for (uint32_t offset = 0; offset < rows; offset += 256) {
++            const uint32_t tileRows = rows - offset < 256 ? rows - offset : 256;
++            if (!GradientRowsReady(expert, row + offset, tileRows, wait)) return false;
++        }
++        const uint32_t start = Begin(expert) + row;
++        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, expert, row, rows);
++        ComputeDp(VCore() / 2, GetBlockNum(), start, start + rows);
++        ++cursor.dpTile;
++        return true;
++    }
++    return false;
++}
++
+ __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& sequence, bool wait)
+ {
+     const uint32_t worker = VCore() / 2;
+@@ -351,51 +418,21 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
+     return false;
+ }
+ 
+-__aicore__ inline bool FusedTrain::CanBorrowSharedGradient()
+-{
+-    if (!borrowShared_ || sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs) return false;
+-    while (sharedProducersReady_ < GetBlockNum()) {
+-        auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(SHARED_VECTOR, 0, sharedProducersReady_));
+-        if (ReadGmByPassDCache(flag) < 2) return false;
+-        ++sharedProducersReady_;
+-    }
+-    return true;
+-}
+-
+-__aicore__ inline void FusedTrain::RunSharedGradient()
+-{
+-    // Shared and routed tiles use the same L1 and event credits. Retire the
+-    // preceding routed tile before the full shared projection resets MMAD.
+-    PipeBarrier<PIPE_ALL>();
+-    const uint32_t job = sharedGradientJob_++;
+-    MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_MX_GRAD, 0, job, 1);
+-    MegaMoeSharedBF16::BackwardMxProjection(a.shared, *cubeGemm, job);
+-    if (sharedGradientJob_ == MegaMoeSharedBF16::kSharedMxGradientJobs)
+-        PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
+-}
+-
+ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, uint32_t rows)
+ {
+     const uint32_t e = BackwardExpert(visit);
+     auto ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM));
+     for (;;) {
+-        bool runShared = false;
+         {
+             MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, row, rows);
+             while (ReadGmByPassDCache(ready) < static_cast<int32_t>(rows)) {
+                 if (CanBorrowDw2(visit)) break;
+-                runShared = CanBorrowSharedGradient();
+-                if (runShared) break;
+                 const uint64_t start = GetSystemCycle();
+                 while (GetSystemCycle() - start < 64) {
+                 }
+             }
+         }
+         if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+-        if (runShared) {
+-            RunSharedGradient();
+-            continue;
+-        }
+         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
+         const uint32_t k = (Rows(donor) + 63) / 64 * 64;
+         const auto params = MakeDw2Params(donor, k);
+@@ -419,8 +456,8 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
+         const uint32_t e = BackwardExpert(visit);
+         const uint32_t m = Rows(e);
+         if (!m) continue;
+-        const auto params = MakeParams(Addr(DqData(e)), Addr(DgradPlane(e, 2, a.w2b) + uint64_t(e) * a.ffn * a.hidden), Addr(DqScale(e)),
+-                                       Addr(DgradPlane(e, 3, a.s2b) + uint64_t(e) * a.ffn * (a.hidden / 32)),
++        const auto params = MakeParams(Addr(DqData(e)), Addr(a.w2b + uint64_t(e) * a.ffn * a.hidden), Addr(DqScale(e)),
++                                       Addr(a.s2b + uint64_t(e) * a.ffn * (a.hidden / 32)),
+                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden);
+         uint32_t sequence = 0;
+         if (a.saveMode == kSaveMxFp8) {
+@@ -431,15 +468,17 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
+                                [&](uint32_t row, uint32_t rows, uint32_t firstCol, uint32_t) __aicore__ {
+                                    if (timer_) timer_->SetWave(plan.WaveId(row));
+                                    WaitDhpInput(visit, row, rows);
+-                                   MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DHP, e, row,
+-                                                                       rows, firstCol * 256);
+-                                   for (uint32_t n = firstCol; n < cols; n += workers) {
+-                                       if (a.balanceMap) replica_.Wait(1, e, n + 1);
+-                                       cubeGemm->Run(params, 0, row / plan.tileM, n);
+-                                       // Release the first tile immediately, then fence pairs as in the original
+-                                       // handoff.
+-                                       if (++sequence & 1U) PublishFlag(DB_SEQUENCE, e, GetBlockIdx(), sequence);
++                                   {
++                                       MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DHP, e,
++                                                                           row, rows, firstCol * 256);
++                                       for (uint32_t n = firstCol; n < cols; n += workers) {
++                                           if (a.balanceMap) replica_.Wait(1, e, n + 1);
++                                           cubeGemm->Run(params, 0, row / plan.tileM, n);
++                                           // Release the first tile immediately, then fence pairs.
++                                           if (++sequence & 1U) PublishFlag(DB_SEQUENCE, e, GetBlockIdx(), sequence);
++                                       }
+                                    }
++                                   if (a.streamDx) RunReadyDx(e, false);
+                                });
+             if (sequence && !(sequence & 1U)) PublishFlag(DB_SEQUENCE, e, GetBlockIdx(), sequence);
+             if (timer_) timer_->SetWave(-1);
+@@ -469,6 +508,10 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
+     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128);
+     GradientTile(e, row, col, rows, columns);
+     SyncFunc<HardEvent::MTE3_S>();
++    if (a.streamDx) {
++        auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / 256)) + 2;
++        AscendC::AtomicAdd(ready, static_cast<int32_t>(rows));
++    }
+     // Each AIV owns complete token-quantization groups, including the expert tail.
+     LocalTensor<bfloat16_t> dGate{TPosition::VECIN, 0, 32768};
+     LocalTensor<bfloat16_t> dUp{TPosition::VECIN, 65536, 32768};
+@@ -478,10 +521,14 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
+     if (DzStripes()) AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
+ }
+ 
+-__aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
+-                                                        bool replayPerExpert)
++__aicore__ inline void FusedTrain::ConsumeGradientTiles(ReturnCursor& cursor, bool replayPerExpert,
++                                                        MegaMoeBalance::GradientTiles::OwnerDrain* drain)
+ {
+     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
++    const bool returnsDx = OwnsDxCombine();
++    // Keep the owner reduction lane free. Helpers can send dP and dX from
++    // different lanes once both have contributed the activation-gradient rows.
++    const bool returnsDp = a.streamDx && (returnsDx == bool(gradientTiles_.sharedHomes));
+     uint32_t precedingTiles = 0;
+     for (uint32_t visit = 0; visit < a.experts; ++visit) {
+         const uint32_t e = BackwardExpert(visit);
+@@ -491,6 +538,10 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
+             WaitFlagValue(DB_SEQUENCE, e, worker, ++sequence);
+             const uint32_t remaining = extent > sub * 128 ? extent - sub * 128 : 0;
+             ConsumeGradientTile(e, row + sub * 128, remaining < 128 ? remaining : 128, col, columns);
++            if (a.streamDx && sequence % 8 == 0) {
++                if (returnsDp) SendNextDpBlock(cursor, false);
++                if (returnsDx) SendNextDxTile(cursor.dxExpert, cursor.dxSequence, false);
++            }
+         };
+         if (a.saveMode == kSaveMxFp8 && m) {
+             const auto plan = LoadWavePlan(e, m, precedingTiles);
+@@ -534,7 +585,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
+             PrepareDExpert(e);
+         }
+         // Try one ready unit between experts; the blocking tail resumes at the same cursor.
+-        if (OwnsDxCombine()) SendNextDxTile(combineExpert, combineSequence, false);
++        if (returnsDp) SendNextDpBlock(cursor, false);
++        if (returnsDx) SendNextDxTile(cursor.dxExpert, cursor.dxSequence, false);
++        if (drain) gradientTiles_.DrainReady(*drain, workers, false, timer_, 2);
+     }
+ }
+ 
+@@ -709,7 +762,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
+         // local dX. Service ready replica or shared-home dW1 jobs using the
+         // same cursor as the opportunistic borrower and final weight phase.
+         if (a.balanceMap && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+-            !UsesBackwardUdma() && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
++            !a.udmaStages && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
+             while (priorityDw1_) {
+                 if (!CanRunReadyDw1Tile() || !priorityDw1_) break;
+                 RunReadyDw1Tile();
+@@ -770,15 +823,6 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
+ {
+     const auto& s = a.shared;
+     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+-    if (s.quantizeBackwardTokens) {
+-        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_TOKEN_QUANT, 0, 0, s.m);
+-        // The shared dHp uses H-axis dY, so this work can run while the
+-        // Cubes compute dHp. SHARED_VECTOR=2 publishes the token operands.
+-        TokenQuantRows(s.x, s.mxXToken.data, s.mxXToken.scale, s.h, worker, workers, s.m, 0, 0);
+-        PipeBarrier<PIPE_ALL>();
+-        TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
+-        PipeBarrier<PIPE_ALL>();
+-    }
+     WaitWorkers(SHARED_CUBE, 0, workers);
+     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
+     MegaMoeSharedBF16::Activation<true>(s, worker, workers);
+@@ -819,7 +863,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+     // with either source replay or an already prepared expert-side X.
+     const bool overlapRoutedDhp =
+         shared && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && (a.replaySourceX || !a.replayRows);
+-    if (a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma() &&
++    if (a.balanceMap && overlapRoutedDhp && a.replaySourceX && !a.udmaStages &&
+         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
+     const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
+     if constexpr (g_coreType == AIV) {
+@@ -835,17 +879,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+             PublishDy();
+         }
+         RankFence(0);
+-        const bool splitReplicaWeights =
+-            a.balanceMap && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
+-        const auto pullWeights = [&](uint32_t matrix) __aicore__ {
++        if (a.balanceMap && VCore() % 2) {
+             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
+             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
+-                          Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384);
+-        };
+-        // dHp needs W2.T and dY. Let its dispatch lane start as soon as W2
+-        // is visible. W1.T is only needed by dX, after shared grad preparation.
+-        if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
++                          Addr(a.w2b), Addr(a.s2b), 0, true, 2, 16384);
++        }
+         if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
+         const uint32_t worker = VCore() / 2;
+         // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
+@@ -858,42 +897,46 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+             if (shared && !overlapRoutedDhp) PublishFlag(REPLAY_READY, 0, worker, 1);
+         } else if (shared) {
+             PrepareSharedGradientInputs();
+-            if (splitReplicaWeights) pullWeights(0);
+         }
+         if (!shared && !startFromSavedX) VectorPublish();
+         if (!overlapRoutedDhp && VCore() % 2) DispatchTiles();
+         if (shared && (a.replayRows || a.replaySourceX) && !overlapRoutedDhp)
+             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+-        uint32_t combineExpert = 0, combineSequence = 0;
+-        ConsumeGradientTiles(combineExpert, combineSequence, overlapRoutedDhp && a.replaySourceX);
+         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes;
+         const bool ownerLane = splitOwner && !OwnsDxCombine();
+         // In the fused MTE path both lanes have already published every dZ/X/dY
+         // input needed by the Cubes. Assign dP to the dX lane on owner ranks so
+         // its sister can continuously service newly published gradient tiles.
+-        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !UsesBackwardUdma();
++        const bool earlyOwner = splitOwner && overlapRoutedDhp && a.replaySourceX && !a.udmaStages;
+         // Every DZ/X/dY consumer has published its per-expert readiness on this
+         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
+         // its sister lane can still be returning dX across the fabric.
+         MegaMoeBalance::GradientTiles::OwnerDrain drain;
+-        if (ownerLane) {
++        if (ownerLane && a.streamDx)
+             gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true);
++        ReturnCursor returns;
++        ConsumeGradientTiles(returns, overlapRoutedDhp && a.replaySourceX, a.streamDx && ownerLane ? &drain : nullptr);
++        if (ownerLane) {
++            if (!a.streamDx)
++                gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true);
+             // Return to dP and the rank handshake as soon as every queue stalls.
+             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
+         }
++        if (a.streamDx && (OwnsDxCombine() == splitOwner)) {
++            while (SendNextDpBlock(returns, true)) {}
++        }
+         if (OwnsDxCombine()) {
+-            while (SendNextDxTile(combineExpert, combineSequence, true)) {
+-            }
++            while (SendNextDxTile(returns.dxExpert, returns.dxSequence, true)) {}
+         }
+         // Each Vector lane publishes DZ_DONE in expert order. The final
+         // publication proves every dHp tile is available for the existing
+         // reduction, while a different lane can still be sending dX.
+         const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+-        if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
++        if (!a.streamDx && (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine()))) {
+             WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
+             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
+             // The other AIV can reduce and return dP while the sending lane drains dX.
+-            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores());
++            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(), 0, Total());
+         }
+ 
+         for (uint32_t e = 0; e < a.experts; ++e)
+@@ -928,23 +971,17 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+                 MegaMoeSharedBF16::BackwardInputs(a.shared, *cubeResource_);
+             }
+             PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 1);
+-            borrowShared_ = overlapRoutedDhp && a.balanceMap && a.replaySourceX && !UsesBackwardUdma();
+             if (overlapRoutedDhp) {
+                 KernelGemm routedGemm(*cubeResource_);
+                 cubeGemm = &routedGemm;
+                 ComputeDBTiles();
+-                if (borrowShared_) {
+-                    for (uint32_t i = sharedProducersReady_; i < GetBlockNum(); ++i)
+-                        WaitFlagValue(SHARED_VECTOR, 0, i, 2);
+-                    while (sharedGradientJob_ < MegaMoeSharedBF16::kSharedMxGradientJobs) RunSharedGradient();
+-                }
+                 cubeGemm = nullptr;
+             }
+-            if (!borrowShared_) {
+-                for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, 2);
++            for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_VECTOR, 0, i, 2);
++            {
+                 MegaMoeSharedBF16::BackwardGradients(a.shared, *cubeResource_, timer_);
+-                PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
+             }
++            PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), 2);
+         }
+         KernelGemm routedGemm(*cubeResource_);
+         cubeGemm = &routedGemm;
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_send_backward.hpp b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_send_backward.hpp
+index 344b9847a731cf5736719712bb955072ba0e5cdb..63248969a445f38743cebe1767530076fd643a2b 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_send_backward.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_send_backward.hpp
+@@ -47,7 +47,7 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
+     LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 256 * 8};
+     GlobalTensor<bfloat16_t> source;
+     GlobalTensor<int32_t> mapSource;
+-    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.packedY) + uint64_t(start) * a.hidden + col);
++    source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(DxData()) + uint64_t(start) * a.hidden + col);
+     mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
+     source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp
+index e65841d88db10819e0998d4cc977f3d738932183..8a047e228a35150617cb31fc059b66089f7323ef 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_vector_backward.hpp
+@@ -50,14 +50,11 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
+     }
+ }
+ 
+-__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
++__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, uint32_t first, uint32_t end)
+ {
+-    const uint32_t rows = Total();
+-    if (rows == 0) {
+-        return;
+-    }
++    if (first >= end) return;
+     const uint32_t f = a.ffn;
+-    const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, VCores());
++    const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(Total(), f, VCores());
+ 
+     // Up to eight rows of dHp occupy [0,4096). The current batch of FP32
+     // products fits before the Gate tile at 64 KiB. Restore the original column
+@@ -70,23 +67,25 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
+     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
+     LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+     BwdSwi swi;
+-    BwdSwi::Arguments args;
+     const bool compressed = a.saveMode == kSaveMxFp8;
+-    args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
+-    args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
+-    args.gateScaleGmAddr = Addr(a.sqg);
+-    args.upScaleGmAddr = Addr(a.squ);
+-    args.gateHighGmAddr = Addr(a.gateHigh);
+-    args.upLowGmAddr = Addr(a.upLow);
+-    args.upHighGmAddr = Addr(a.upHigh);
+-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+-    args.savedGateUpMode = a.saveMode;
+-    swi.Init(args);
+-    swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
+-    swi.SetDpInput(Addr(a.db));
++    if (!compressed) {
++        BwdSwi::Arguments args;
++        args.gatePlaneGmAddr = Addr(a.gate);
++        args.upPlaneGmAddr = Addr(a.up);
++        args.gateScaleGmAddr = Addr(a.sqg);
++        args.upScaleGmAddr = Addr(a.squ);
++        args.gateHighGmAddr = Addr(a.gateHigh);
++        args.upLowGmAddr = Addr(a.upLow);
++        args.upHighGmAddr = Addr(a.upHigh);
++        args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
++        args.savedGateUpMode = a.saveMode;
++        swi.Init(args);
++        swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
++        swi.SetDpInput(Addr(a.db));
++    }
+ 
+-    for (uint32_t row = worker * batch; row < rows; row += workers * batch) {
+-        const uint32_t take = rows - row < batch ? rows - row : batch;
++    for (uint32_t row = first + worker * batch; row < end; row += workers * batch) {
++        const uint32_t take = end - row < batch ? end - row : batch;
+         for (uint32_t col = 0; col < f; col += 256) {
+             const uint32_t cols = f - col < 256 ? f - col : 256;
+             if (compressed) {
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/timer/ascend_timer.hpp b/experiments/megamoe/csrc/kernels/mega_moe/timer/ascend_timer.hpp
+index 7c6e3a4ee40039d79bb30975691ddb3575a78cd9..3e96fd13be98b7f04f265b6791fa2c510a030d5d 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/timer/ascend_timer.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/timer/ascend_timer.hpp
+@@ -84,8 +84,6 @@ enum DynamicTimingType {
+     AIV_REPLICA_W2,
+     AIV_OWNER_W1_PUSH,
+     AIV_OWNER_W2_PUSH,
+-    AIC_BW_SHARED_MX_GRAD,
+-    AIV_BW_SHARED_TOKEN_QUANT,
+ #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+     AIC_PIPELINE_WAIT,
+     AIV_PIPELINE_WAIT,
+diff --git a/experiments/megamoe/csrc/plan.hpp b/experiments/megamoe/csrc/plan.hpp
+index 44791b323c1b083890c8085afc32349504b4e92b..2a2dac1d90aa71eb357e259458dc0b17477d0d9e 100644
+--- a/experiments/megamoe/csrc/plan.hpp
++++ b/experiments/megamoe/csrc/plan.hpp
+@@ -126,8 +126,7 @@ public:
+         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
+         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
+         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
+-        c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
+-        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights);
++        c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica);
+ 
+ private:
+     PlatformInfo platform_;
+diff --git a/experiments/megamoe/csrc/shared_bf16.hpp b/experiments/megamoe/csrc/shared_bf16.hpp
+index 7a9618cf935fa56dad9ef435506270ff1d406d3a..e959d78197bf039d43f895b3e17f5e060d4c6665 100644
+--- a/experiments/megamoe/csrc/shared_bf16.hpp
++++ b/experiments/megamoe/csrc/shared_bf16.hpp
+@@ -11,17 +11,13 @@ struct SharedBF16Launch {
+     std::vector<torch::Tensor> scratch;
+ 
+     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
+-                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
+-                     bool allowBackwardTokenQuant = false)
++                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0)
+     {
+         if (tensors.empty()) return;
+         const size_t base = backward ? 6 : 4;
+         bool mx = tensors.size() != base;
+         const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
+-        const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant && !recompute &&
+-                                            tensors.size() == base + 6;
+-        TORCH_CHECK(!mx || useRoutedQuantizedX || quantizeBackwardTokens ||
+-                        tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
++        TORCH_CHECK(!mx || useRoutedQuantizedX || tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
+                     "Incomplete shared MXFP8 expert state");
+         const int64_t m = like.size(0), h = like.size(1);
+         const auto& w2 = tensors[2];
+@@ -92,9 +88,8 @@ struct SharedBF16Launch {
+                 args.mxDy = operand(m, h);
+                 args.mxW1T = operand(2 * h, f);
+                 args.mxW2T = operand(f, h);
+-                args.quantizeBackwardTokens = quantizeBackwardTokens;
+-                args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
+-                args.mxDyToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
++                args.mxXToken = operand(h, pad);
++                args.mxDyToken = operand(h, pad);
+                 args.mxDz = quantBuffer(2 * m * f);
+                 args.mxDzToken = quantBuffer(2 * f * pad);
+                 args.mxActivationToken = quantBuffer(f * pad);
+diff --git a/experiments/megamoe/csrc/w8a8_tuning_gate.hpp b/experiments/megamoe/csrc/w8a8_tuning_gate.hpp
+index a278011dfb5a35becd58e9e1c84b75c1dc11103d..8523831fd63ca0ea2e3a95fb90f0a2137ac60bee 100644
+--- a/experiments/megamoe/csrc/w8a8_tuning_gate.hpp
++++ b/experiments/megamoe/csrc/w8a8_tuning_gate.hpp
+@@ -21,7 +21,7 @@ inline bool UseW8A8Tuning(uint32_t world, uint32_t tokens, uint32_t hidden, uint
+ #endif
+     return world == 8 && tokens == 4096 && hidden == 7168 && ffn == 2560 && topk == 8 &&
+            ((!flexbal && experts == 8 && transport == 22) ||
+-            (flexbal && physicalPolicy && experts == 16 && (transport == 0 || transport == 2))) && limit == 10.0F && shared_mx && saved_mx &&
++            (flexbal && physicalPolicy && experts == 16 && transport == 0)) && limit == 10.0F && shared_mx && saved_mx &&
+            replay_x && !bf16_dispatch && !fp32_topk;
+ }
+ } // namespace deepep::megamoe
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/_w8a8.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/_w8a8.py
+index fbcf39500a2191f4ab2fafe380ae65402bd27c41..ee7c7538ab9362274e38fa090bd0272b01a99cbb 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/_w8a8.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/_w8a8.py
+@@ -5,7 +5,6 @@
+ 
+ import math
+ from typing import NamedTuple
+-from weakref import ref
+ 
+ import torch
+ from torch.autograd.function import once_differentiable
+@@ -184,59 +183,30 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
+     return finish
+ 
+ 
+-def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False):
+-    planes = q1[0], q2[0], q1[1], q2[1]
+-    epoch = 0
+-    if cacheable and all(not plane.is_inference() for plane in planes):
+-        previous, references, versions = getattr(owner, "_mx_publication", (0, (), ()))
+-        current = tuple(plane._version for plane in planes)
+-        if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
+-            previous += 1
+-            owner._mx_publication = previous, tuple(ref(plane) for plane in planes), current
+-        epoch = previous
+-    owner._balance.publish_mx(*planes, mapping, admission, epoch)
+-
+-
+-def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False):
+-    balance = owner._balance
+-    home = q1[0].shape[0]
+-    ready = mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
+-    inputs = (*q1, *q2)
+-    shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
+-    tags = None
+-    if (cacheable and direct_home and not owner_push and owner.fuse_shared_and_redispatch
+-            and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
+-            and all(length % 256 == 0 for length in q1[0].shape[1:])):
+-        # Neither saved-MX forward nor direct-home backward retains these
+-        # operands for a later kernel. Both directions have the same byte sizes.
+-        if owner._mx_replica_scratch is None:
+-            scratch = tuple(value.new_empty((value.numel() * 2,)) for value in inputs)
+-            tags = mapping.new_zeros((2, home, balance.aic_workers, 8), dtype=torch.int64)
+-            owner._mx_replica_scratch = scratch, tags
+-        scratch, tags = owner._mx_replica_scratch
+-        planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
+-    else:
+-        planes = tuple(value.new_empty(shape) for value, shape in zip(inputs, shapes))
+-        if not direct_home:
+-            for result, source in zip(planes, inputs):
+-                result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
+-    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, tags)
+-    return planes[:2], planes[2:], (descriptor, ready) if tags is None else (descriptor, ready, tags)
+-
+-
+-def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
+-                       cacheable=False):
++def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False):
+     if placement is None or not placement.uses_physical:
+         allocations.remember((*q1, *q2))
+         return q1, q2, ()
++    balance = owner._balance
+     if not owner_push:
+-        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
+-    first, second, replica = _physical_weight_planes(
+-        owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home, cacheable=cacheable
+-    )
+-    allocations.remember((*first, *second, *replica))
++        balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping)
++    home = q1[0].shape[0]
++    ready = placement.mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
++    descriptor = balance.make_forward_descriptor(placement.mapping, ready, owner_push)
++
++    def physical(tensor):
++        result = tensor.new_empty((2 * home, *tensor.shape[1:]))
++        # Preserve packed MX values and scales on the native byte-copy path.
++        result[:home].view(torch.uint8).copy_(tensor.view(torch.uint8))
++        return result
++
++    first = tuple(physical(value) for value in q1)
++    second = tuple(physical(value) for value in q2)
++    # Newly allocated tensors, the ready lines and descriptor all belong to the
++    # current launch stream. Remember their producer for saved-tensor hooks.
++    allocations.remember((*first, *second, descriptor, ready))
+     placement.mapping.record_stream(torch.npu.current_stream())
+-    return first, second, replica
++    return first, second, (descriptor, ready)
+ 
+ 
+ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None, prepared=None):
+@@ -263,12 +233,12 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
+     home = ()
+     admission = None
+     if execution is None:
+-        q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations,
+-                                             owner_push=owner.flexbal_owner_push, cacheable=prepared is not None)
++        q1, q2, replica = _execution_weights(owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push)
+     else:
+         # Home slots read the original planes. Only replica slots are filled by the wave.
+         home = (*q1, *q2)
+         admission = placement._work[-8:]
++        owner._balance.publish_mx(q1[0], q2[0], q1[1], q2[1], placement.mapping, admission)
+         q1, q2, replica = execution
+         placement.forward_execution = None
+         allocations.remember((*q1, *q2, *replica))
+@@ -507,11 +477,7 @@ class W8A8Function(torch.autograd.Function):
+                 w1.record_stream(caller)
+                 w2.record_stream(caller)
+                 weights = (*_block_quant(w1.transpose(-1, -2))[:2], *_block_quant(w2.transpose(-1, -2))[:2])
+-            home_weights = weights if placement and placement.uses_physical else ()
+-            q1, q2, replica = _execution_weights(
+-                owner, weights[:2], weights[2:], placement, ctx.allocations,
+-                direct_home=bool(home_weights), cacheable=w1 is None
+-            )
++            q1, q2, replica = _execution_weights(owner, weights[:2], weights[2:], placement, ctx.allocations)
+             weights = (*q1, *q2)
+             shared = ()
+             recompute_shared = sw1 is not None and shared_z is None
+@@ -528,12 +494,9 @@ class W8A8Function(torch.autograd.Function):
+                         *_shared_operand(contiguous_dy),
+                         *_shared_w1_transposed(sw1),
+                         *_shared_operand(sw2[0].T),
++                        *_token_operand(source),
++                        *_token_operand(contiguous_dy),
+                     )
+-                    native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
+-                                     and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
+-                                     and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
+-                    if not native_tokens:
+-                        shared += (*_token_operand(source), *_token_operand(contiguous_dy))
+             if capture is not None:
+                 capture.begin_backward()
+             if finish_shared is not None:
+@@ -541,7 +504,7 @@ class W8A8Function(torch.autograd.Function):
+             balance_args = ()
+             if placement and placement.uses_physical:
+                 owner._gradient_epoch += 1
+-                balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0], home_weights)
++                balance_args = (placement.mapping, owner._balance_offset, owner._gradient_epoch, replica[0])
+             dx, dp, dw1, dw2, timer = plan.backward(
+                 contiguous_dy,
+                 p,
+@@ -612,6 +575,14 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
+     return state
+ 
+ 
++def _prepare_rank_forward(buffer, mapping, pairs):
++    home = pairs[0][0].shape[0]
++    ready = mapping.new_zeros((2, 2 * home, buffer._balance.aic_workers, 16))
++    descriptor = buffer._balance.make_forward_descriptor(mapping, ready, False)
++    first, second = (tuple(t.new_empty((2 * home, *t.shape[1:])) for t in pair) for pair in pairs)
++    return first, second, (descriptor, ready)
++
++
+ def validate_shared(buffer, sw1, sw2, match):
+     if buffer.num_shared_experts == 0:
+         if sw1 is not None or sw2 is not None:
+@@ -694,9 +665,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
+                     buffer._planner_stream.wait_stream(caller)
+                     buffer._prepare(bs, experts=2 * e)
+                     pairs = home_planes if prepared is None else tuple(w.forward_pair for w in prepared)
+-                    execution = _physical_weight_planes(
+-                        buffer, outputs[1], *pairs, direct_home=True, cacheable=prepared is not None
+-                    )
++                    execution = _prepare_rank_forward(buffer, outputs[1], pairs)
+                     with torch.no_grad():
+                         qx = _shared_operand(x)
+                         caller.wait_event(weights_ready)
+@@ -716,27 +685,13 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
+             signature = (sequence, bs, limit, str(p.dtype), gradients, buffer.save_dispatched_x,
+                          buffer.dispatch_rebuilder_factory is not None, buffer.shared_forward is not None,
+                          buffer.shared_backward is not None, sw2.shape[-1] if shared else 0)
+-            cost = buffer.flexbal_cost_ns
+-            placement_args = {} if cost is None else {"cost_ns": cost}
+-            if cost is not None:
+-                signature += (cost,)
+             planner_stream = buffer._planner_stream if parallel else caller
+             with torch.npu.stream(planner_stream):
+                 buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                           buffer.flexbal_proportional, call_signature("W8A8 forward", signature),
+-                                          p, buffer.flexbal_fixed_owner, **placement_args)
++                                          p, buffer.flexbal_fixed_owner)
+                 placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
+                                            buffer.flexbal_proportional, buffer.flexbal_fixed_owner, defer_status=parallel)
+-                if parallel:
+-                    if prepared is None:
+-                        planner_stream.wait_event(weights_ready)
+-                    else:
+-                        for weight in prepared:
+-                            planner_stream.wait_event(weight.ready)
+-                    q1, q2 = pairs
+-                    # Publish only after admission, on the planner stream. The
+-                    # caller can finish shared Gate/Up while the ranks exchange.
+-                    _publish_mx(buffer, q1, q2, mapping, workspace[-8:], cacheable=prepared is not None)
+             if parallel:
+                 caller.wait_stream(planner_stream)
+                 placement.forward_execution = execution
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/api.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/api.py
+index 5e8632ddb494ac67ccc2aa369adf59cbd26b7c0f..eb06c4093036cf4be6413058a35b5b53f107b60d 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/api.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/api.py
+@@ -143,7 +143,6 @@ class SymmBuffer:
+         backward_combine: str | None = None,
+         route_weight_before_quant: bool = False,
+         variable_token_counts: bool = False,
+-        flexbal_cost_ns: tuple[int, ...] | None = None,
+     ):
+         import torch
+         import torch.distributed as dist
+@@ -158,7 +157,6 @@ class SymmBuffer:
+         if gmm1_save_type is None:
+             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
+         error = None
+-        placement_cost = None
+         try:
+             udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
+             if udma_available:
+@@ -204,14 +202,6 @@ class SymmBuffer:
+             if flexbal and (not w8a8_training or size != 8 or num_experts // size > 32
+                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
+                 raise ValueError("W8A8 FlexBal requires EP8, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+-            if flexbal_cost_ns is not None:
+-                if not flexbal or flexbal_fixed_owner:
+-                    raise ValueError("flexbal_cost_ns requires online W8A8 FlexBal")
+-                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
+-                    raise ValueError("flexbal_cost_ns requires four costs and accepts a fifth uncertainty in nanoseconds")
+-                for index, value in enumerate(flexbal_cost_ns):
+-                    integer("flexbal_cost_ns", value, 1 if index == 0 else 0, (1 << 31) - 1)
+-                placement_cost = tuple(flexbal_cost_ns)
+             if fuse_shared_and_redispatch:
+                 if not w8a8_training or num_shared_experts != 1:
+                     raise ValueError("Fused shared and redispatch requires one W8A8 training shared expert")
+@@ -283,7 +273,6 @@ class SymmBuffer:
+             udma_stages,
+             route_weight_before_quant,
+             variable_token_counts,
+-            placement_cost,
+         )
+         collective_check(group, "configuration", error, config)
+         ext = _extension()
+@@ -347,11 +336,9 @@ class SymmBuffer:
+         self.flexbal_proportional = flexbal_proportional
+         self.flexbal_fixed_owner = flexbal_fixed_owner
+         self.flexbal_owner_push = flexbal_owner_push
+-        self.flexbal_cost_ns = placement_cost
+         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+         self.dispatch_rebuilder_factory = None
+         self._balance = self.last_plan = None
+-        self._mx_replica_scratch = None
+         self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
+         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
+         self._sequence = self._gradient_epoch = 0
+@@ -702,7 +689,6 @@ class SymmBuffer:
+             if getattr(self, "_balance", None) is not None:
+                 self._balance.close()
+                 self._balance = self.last_plan = None
+-            self._mx_replica_scratch = None
+             self._plan = self._plan_bs = self._plan_key = None
+             self._w8a8_backward_plan = None
+             self._graph_plans.clear()
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/timer/bf16/protocol.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/timer/bf16/protocol.py
+index 50daec724bfe180bc91744241348bcc1ad030298..f23abab4b53166ba0b133e0ca2f76c711c3b49cd 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/timer/bf16/protocol.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/timer/bf16/protocol.py
+@@ -84,8 +84,6 @@ DYNAMIC_NAMES = [
+     "AIV_REPLICA_W2",
+     "AIV_OWNER_W1_PUSH",
+     "AIV_OWNER_W2_PUSH",
+-    "AIC_BW_SHARED_MX_GRAD",
+-    "AIV_BW_SHARED_TOKEN_QUANT",
+     "AIC_PIPELINE_WAIT",
+     "AIV_PIPELINE_WAIT",
+     "AIC_PIPELINE_PUBLISH",
+@@ -97,13 +95,7 @@ def dynamic_names(count):
+     # Upstream detail captures append four families directly to the base 32.
+     if count == 36:
+         return DYNAMIC_NAMES[:32] + DYNAMIC_NAMES[-4:]
+-    before_shared = DYNAMIC_NAMES.index("AIC_BW_SHARED_MX_GRAD")
+-    if count == before_shared + 4:
+-        return DYNAMIC_NAMES[:before_shared] + DYNAMIC_NAMES[-4:]
+-    before_shared_tokens = DYNAMIC_NAMES.index("AIV_BW_SHARED_TOKEN_QUANT")
+-    if count == before_shared_tokens + 4:
+-        return DYNAMIC_NAMES[:before_shared_tokens] + DYNAMIC_NAMES[-4:]
+-    if count not in (32, DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), before_shared, before_shared_tokens,
++    if count not in (32, DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"),
+                      DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT"), len(DYNAMIC_NAMES)):
+         raise ValueError("unsupported training Timer dynamic family count")
+     return DYNAMIC_NAMES[:count]
+diff --git a/experiments/megamoe/tests/w8a8/cost_placement_test.cpp b/experiments/megamoe/tests/w8a8/cost_placement_test.cpp
+deleted file mode 100644
+index c7862bf3df28dc364abed8edf1117f8abe4bcfb8..0000000000000000000000000000000000000000
+--- a/experiments/megamoe/tests/w8a8/cost_placement_test.cpp
++++ /dev/null
+@@ -1,82 +0,0 @@
+-// Copyright (c) 2026, FlexBal contributors
+-#include <algorithm>
+-#include <array>
+-#include <cassert>
+-#include <iostream>
+-#include <random>
+-
+-#include "moonep_cost_placement.hpp"
+-
+-using namespace MegaMoeBalance;
+-
+-using Counts = std::array<int32_t, kCostMaxMoves>;
+-
+-int CheckPlacement(const Counts& counts, int home, int capacity, RankPlacementCost cost)
+-{
+-    Counts scratch = counts;
+-    std::array<PlacementMove, kCostMaxMoves> moves{};
+-    const int selected = ChoosePlacementMoves(scratch.data(), home, capacity, cost, moves.data());
+-    if (selected < 0) return selected;
+-
+-    std::array<std::array<int32_t, kCostRanks>, kCostMaxMoves> alloc{};
+-    std::array<int32_t, kCostRanks> replicas{};
+-    for (int expert = 0; expert < kCostRanks * home; ++expert) alloc[expert][expert / home] = counts[expert];
+-    for (int i = 0; i < selected; ++i) {
+-        const auto [expert, worker, rows] = moves[i];
+-        const int owner = expert / home;
+-        assert(expert >= 0 && expert < kCostRanks * home);
+-        assert(worker >= 0 && worker < kCostRanks && worker != owner);
+-        assert(rows > 0 && rows <= alloc[expert][owner] && alloc[expert][worker] == 0);
+-        alloc[expert][owner] -= rows;
+-        alloc[expert][worker] = rows;
+-        assert(++replicas[worker] <= home);
+-    }
+-    std::array<int32_t, kCostRanks> loads{};
+-    for (int expert = 0; expert < kCostRanks * home; ++expert) {
+-        int32_t sum = 0;
+-        for (int rank = 0; rank < kCostRanks; ++rank) {
+-            sum += alloc[expert][rank];
+-            loads[rank] += alloc[expert][rank];
+-        }
+-        assert(sum == counts[expert]);
+-    }
+-    assert(*std::max_element(loads.begin(), loads.end()) <= capacity);
+-    return selected;
+-}
+-
+-int main()
+-{
+-    constexpr RankPlacementCost p1{500, 400000, 140000, 1100000};
+-    Counts counts{};
+-    for (int rank = 0; rank < kCostRanks; ++rank) counts[rank * 8] = 32768;
+-    assert(CheckPlacement(counts, 8, 71168, p1) == 0);
+-    counts[0] += 7 * 960;
+-    for (int rank = 1; rank < kCostRanks; ++rank) counts[rank * 8] -= 960;
+-    assert(CheckPlacement(counts, 8, 71168, p1) == 0);
+-    assert(CheckPlacement(counts, 8, 32768, p1) == 7);
+-    assert(CheckPlacement(counts, 8, 32767, p1) < 0);
+-
+-    counts[0] += 7 * 4500;
+-    for (int rank = 1; rank < kCostRanks; ++rank) counts[rank * 8] -= 4500;
+-    assert(CheckPlacement(counts, 8, 71168, p1) == 7);
+-
+-    const Counts multiple{2420, 124, 650, 720, 856, 912, 1080, 1430};
+-    assert(CheckPlacement(multiple, 1, 8192, {1000, 480000, 70000, 60000}) == 1);
+-
+-    const int32_t twin[kCostRanks]{39322, 27000, 39322, 31000, 31000, 31000, 31750, 31750};
+-    counts = {};
+-    for (int rank = 0; rank < kCostRanks; ++rank) counts[rank * 8] = twin[rank];
+-    assert(CheckPlacement(counts, 8, 71168, {533, 189180, 108134, 496463}) == 5);
+-    assert(CheckPlacement(counts, 8, 71168, {533, 189180, 108134, 496463, 136448}) == 7);
+-
+-    std::mt19937 rng(1234);
+-    for (const int home : {1, 8, 16, 32}) {
+-        for (int sample = 0; sample < 1000; ++sample) {
+-            for (int expert = 0; expert < kCostRanks * home; ++expert) {
+-                counts[expert] = (rng() % 9) ? (rng() % 5000) : 0;
+-            }
+-            assert(CheckPlacement(counts, home, 160000, p1) >= 0);
+-        }
+-    }
+-    std::cout << "PASS fixed, partial, full, capacity and 4000 placements\n";
+-}
+diff --git a/experiments/megamoe/tests/w8a8/replay_policy.cpp b/experiments/megamoe/tests/w8a8/replay_policy.cpp
+deleted file mode 100644
+index cfe20f5244236f4e7b05a15a1a91e61dcf5dcac1..0000000000000000000000000000000000000000
+--- a/experiments/megamoe/tests/w8a8/replay_policy.cpp
++++ /dev/null
+@@ -1,41 +0,0 @@
+-// Execute the same scalar placement policy on recorded expert histograms.
+-#include <array>
+-#include <iostream>
+-#include <sstream>
+-#include <string>
+-
+-#include "moonep_cost_placement.hpp"
+-
+-int main()
+-{
+-    using namespace MegaMoeBalance;
+-    int home = 0, capacity = 0;
+-    RankPlacementCost cost{};
+-    std::string header;
+-    std::getline(std::cin, header);
+-    std::istringstream profile(header);
+-    if (!(profile >> home >> capacity >> cost.rowNs >> cost.ownerReplicaNs >> cost.workerReplicaNs >> cost.activeNs) ||
+-        home < 1 || home > int(kMaxHomeExperts)) return 2;
+-    profile >> cost.uncertaintyNs;
+-    std::string name;
+-    while (std::cin >> name) {
+-        std::array<int32_t, kCostMaxMoves> counts{};
+-        std::array<int32_t, kCostRanks> loads{};
+-        for (int e = 0; e < kCostRanks * home; ++e) {
+-            if (!(std::cin >> counts[e]) || counts[e] < 0) return 2;
+-            loads[e / home] += counts[e];
+-        }
+-        std::array<PlacementMove, kCostMaxMoves> moves{};
+-        const int take = ChoosePlacementMoves(counts.data(), home, capacity, cost, moves.data());
+-        int moved = 0;
+-        for (int i = 0; i < take; ++i) {
+-            const auto [expert, worker, rows] = moves[i];
+-            loads[expert / home] -= rows;
+-            loads[worker] += rows;
+-            moved += rows;
+-        }
+-        std::cout << name << ' ' << take << ' ' << moved;
+-        for (const int load : loads) std::cout << ' ' << load;
+-        std::cout << '\n';
+-    }
+-}
+diff --git a/experiments/megamoe/tests/w8a8/run_training.py b/experiments/megamoe/tests/w8a8/run_training.py
+index 93b502f988c0dfa09d114331410db7a53f2a6d3c..64da02c1176d0b8183dcd8f6a48fcc718f266d48 100644
+--- a/experiments/megamoe/tests/w8a8/run_training.py
++++ b/experiments/megamoe/tests/w8a8/run_training.py
+@@ -30,8 +30,6 @@ def arguments():
+     parser.add_argument("--flexbal-fixed-owner", action="store_true")
+     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
+     parser.add_argument("--flexbal-proportional", action="store_true")
+-    parser.add_argument("--flexbal-cost-ns", type=int, nargs="+", metavar="NS",
+-                        help="Row, owner replica, worker replica, replica-path and optional uncertainty costs")
+     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
+     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
+     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
+@@ -295,7 +293,6 @@ def main():
+             dispatch_bf16=args.dispatch_bf16,
+             flexbal=args.flexbal,
+             flexbal_proportional=args.flexbal_proportional,
+-            flexbal_cost_ns=args.flexbal_cost_ns,
+             flexbal_fixed_owner=args.flexbal_fixed_owner,
+             flexbal_owner_push=args.flexbal_owner_push,
+             fuse_shared_and_redispatch=args.fuse_shared_and_redispatch,
+diff --git a/experiments/megamoe/tests/w8a8/test_training_reference.py b/experiments/megamoe/tests/w8a8/test_training_reference.py
+index 8eda2cd545a1f72532c16f63424479c75876c74a..ae7f56a0ff0fc086356ce488bdab9a2f2c0ce716 100644
+--- a/experiments/megamoe/tests/w8a8/test_training_reference.py
++++ b/experiments/megamoe/tests/w8a8/test_training_reference.py
+@@ -251,49 +251,6 @@ def test_autograd_shared_save_and_native_replay(monkeypatch, route_mode, save_sh
+         assert (grad == expected).all()
+ 
+ 
+-def test_owner_publication_epoch_tracks_weight_identity_and_version():
+-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+-    epochs = []
+-    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])))
+-    mapping = torch.zeros(1, dtype=torch.int32)
+-    q1 = (torch.zeros(1), torch.zeros(1))
+-    q2 = (torch.zeros(1), torch.zeros(1))
+-
+-    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+-    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+-    q1[0].add_(1)
+-    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+-    implementation._publish_mx(owner, q2, q1, mapping)
+-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+-
+-    assert epochs == [1, 1, 2, 3, 0, 3]
+-
+-
+-def test_resident_replica_storage_is_shared_across_directions_with_private_launch_flags():
+-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+-    balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda mapping, ready, push, cache: mapping)
+-    owner = SimpleNamespace(_balance=balance, _mx_replica_scratch=None, fuse_shared_and_redispatch=True,
+-                            gmm1_save_type="mxfp8", _udma_stages=0)
+-    mapping = torch.empty((8, 2), dtype=torch.int32)
+-
+-    def planes(widths):
+-        return tuple((torch.empty((1, rows, cols)), torch.empty((1, rows, cols // 32))) for rows, cols in widths)
+-
+-    first = implementation._physical_weight_planes(
+-        owner, mapping, *planes(((512, 768), (768, 256))), direct_home=True, cacheable=True
+-    )
+-    second = implementation._physical_weight_planes(
+-        owner, mapping, *planes(((768, 512), (256, 768))), direct_home=True, cacheable=True
+-    )
+-    for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
+-        assert forward.data_ptr() == backward.data_ptr()
+-        assert forward.shape != backward.shape
+-    assert first[2][1] is not second[2][1]
+-    assert first[2][2] is second[2][2]
+-    assert first[2][2].shape == (2, 1, 2, 8)
+-
+-
+ @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype):
+     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")

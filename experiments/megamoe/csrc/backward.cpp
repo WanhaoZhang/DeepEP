@@ -1,0 +1,462 @@
+#include "w8a8_tuning_gate.hpp"
+// Copyright (c) 2026, Lu Lu
+// Modified by guofanfeng 2026
+
+#include "plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+#include "bench_launch_barrier.hpp"
+#endif
+#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "shared_bf16.hpp"
+#include "check.hpp"
+#include "shmem.h"
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
+#include "host_utils.hpp"
+#include "kernel_launch.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
+
+#include "kernels/mega_moe/common/mega_moe_workspace_backward.hpp"
+
+namespace {
+
+constexpr std::size_t kBackwardTopkPartialUbBytes = 128ULL * 1024ULL;
+constexpr std::size_t kA5Fp32PerVectorRegister = 64ULL;
+
+using MegaMoeBF16BackwardWorkspaceLayout = MegaMoeBF16Impl::BackwardWorkspaceLayout;
+
+torch::Tensor AllocateBackwardWorkspace(const MegaMoeBF16BackwardWorkspaceLayout& layout, const torch::Tensor& like)
+{
+    // dO, recomputed gate/up, dZ, Hp and dP partials are payload regions.
+    // Their valid packed rows are fully overwritten before any consumer runs.
+    // Atomic dispatch/ready/done counters and the per-producer progress suffix require zero.
+    TORCH_CHECK(layout.controlOffset <= layout.totalBytes &&
+                    layout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
+                "invalid MegaMoe BF16 backward workspace initialization range");
+    auto workspace = torch::empty({static_cast<int64_t>(layout.totalBytes)}, like.options().dtype(torch::kUInt8));
+    workspace
+        .narrow(0, static_cast<int64_t>(layout.controlOffset),
+                static_cast<int64_t>(layout.totalBytes - layout.controlOffset))
+        .zero_();
+    return workspace;
+}
+
+}  // namespace
+
+namespace deepep::megamoe::bf16 {
+
+BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights, torch::Tensor weight1,
+                                  torch::Tensor weight2, torch::Tensor expertTokenNums,
+                                  torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
+                                  double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
+                                  const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay)
+{
+    TORCH_CHECK(address_ != 0, "training operator has been closed");
+    TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
+    const torch::Tensor timer =
+        captureTimer ? AllocateTimer(gradY, topkWeights, weight1, weight2, maxRecvTokens, 1, save_gmm1_output)
+                     : torch::Tensor();
+    auto context = Context(gradY);
+    const int worldSize = world_size_;
+    CheckTensor(gradY, 2, "grad_y");
+    CheckTensor(topkWeights, 2, "topk_weights");
+    CheckTensor(weight1, 3, "weight1");
+    CheckTensor(weight2, 3, "weight2");
+    CheckTensor(expertTokenNums, 1, "expert_token_nums");
+    CheckTensor(trainingSavedState, 1, "training_saved_state");
+    CheckTensor(dispatchOutput, source_replay ? 2 : 1, source_replay ? "source X" : "dispatch_output");
+    const int64_t m = gradY.size(0);
+    const int64_t k = gradY.size(1);
+    const int64_t expertPerRank = weight1.size(0);
+    const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
+    const int64_t n = weightLayout.n;
+    TORCH_CHECK(topkWeights.size(0) == m, "topk_weights must have shape [m, topk]");
+    const int64_t topk = topkWeights.size(1);
+    TORCH_CHECK(expertTokenNums.numel() == expertPerRank, "expert_token_nums must have one entry per local expert");
+    // Only persistent saved-state is consumed by backward; NPU/contiguous/dims via CheckTensor.
+    TORCH_CHECK(trainingSavedState.scalar_type() == torch::kUInt8, "training_saved_state must be UInt8");
+    TORCH_CHECK(gradY.scalar_type() == torch::kBFloat16, "grad_y must be bfloat16");
+    const auto topkWeightType = TopkWeightType(topkWeights.scalar_type());
+    const auto topkWeightBytes = MegaMoeBF16Impl::TopkWeightBytes(topkWeightType);
+    TORCH_CHECK(weight1.scalar_type() == torch::kBFloat16, "weight1 must be bfloat16");
+    TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
+    TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
+    TORCH_CHECK(shared.empty() || shared.size() == 6, "Expected shared X, W1, W2, Gate/Up, dW1 and dW2");
+    SharedBF16Launch local(shared, gradY, swigluLimit, allocations_, true, recompute_shared);
+    auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
+                                topkWeightType, weightLayout.transW);
+    const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
+    if (source_replay) {
+        TORCH_CHECK(dispatchOutput.scalar_type() == torch::kBFloat16 && dispatchOutput.device() == gradY.device() &&
+                        dispatchOutput.sizes() == gradY.sizes(),
+                    "source X must match grad_y's BF16 shape and device");
+        allocations_.RecordIfForeign(dispatchOutput);
+        tiling.replaySourceX = reinterpret_cast<uint64_t>(dispatchOutput.data_ptr());
+        dispatchOutput =
+            torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
+    } else {
+        TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
+                        static_cast<uint64_t>(dispatchOutput.numel()) >= dispatchOutputLayout.totalBytes,
+                    "dispatch_output must be UInt8 with at least ", dispatchOutputLayout.totalBytes, " bytes");
+    }
+
+    tiling.shared = local.args;
+    using SwigluUb = MegaMoeBF16Impl::BackwardSwigluUbLayout;
+    const std::size_t ubRestoreBytes = AlignUp(static_cast<std::size_t>(worldSize) * expertPerRank, 128ULL) * 4ULL;
+    const std::size_t dispatchElements =
+        AlignUp(static_cast<std::size_t>(tiling.dispatchRows) * static_cast<std::size_t>(k), 32ULL);
+    const std::size_t ubP0ScratchBytes = 4ULL * dispatchElements +
+                                         AlignUp(2ULL * static_cast<std::size_t>(k) * sizeof(uint16_t), 32ULL) +
+                                         ubRestoreBytes;
+    const std::size_t ubUnpermuteBytes = 3ULL * AlignUp(6ULL * static_cast<std::size_t>(k), 32ULL);
+    const std::size_t dpPartialTiles = MegaMoeBF16Impl::BackwardTopkPartialCount(tiling.savedGateUpMode, n / 2);
+    const std::size_t alignedDpPartialTiles = AlignUp(dpPartialTiles * sizeof(float), 32ULL) / sizeof(float);
+    TORCH_CHECK((alignedDpPartialTiles + kA5Fp32PerVectorRegister - 1) * sizeof(float) <= kBackwardTopkPartialUbBytes,
+                "MegaMoe BF16 backward n=", n, " exceeds the P6 partial-reduction UB capacity");
+    const std::size_t ubTopkBytes =
+        kBackwardTopkPartialUbBytes + AlignUp(1024ULL * topkWeightBytes, 32ULL) +
+        AlignUp(static_cast<std::size_t>(worldSize) * expertPerRank * sizeof(int32_t), 32ULL);
+    const std::size_t ubResetBytes = MegaMoeBF16Impl::ForwardDispatchUbLayout::kCountResetChunkBytes;
+    // These phases own UB at different times. Include the post-P6 count
+    // reset and the P6 route and prefix buffers in the UB budget.
+    const uint32_t savedMode = tiling.savedGateUpMode;
+    const std::size_t p1UbBytes =
+        savedMode == MegaMoeBF16Impl::kSaveMxFp8 ? SwigluUb::kMxScratchEnd : SwigluUb::kWorkTileBytes;
+    const std::size_t ubFootprint =
+        std::max({p1UbBytes, ubP0ScratchBytes, ubUnpermuteBytes, ubTopkBytes, ubResetBytes});
+    const uint64_t ubBudget = std::min<uint64_t>(platform_.ub, 248ULL * 1024ULL);
+    TORCH_CHECK(ubFootprint <= ubBudget, "MegaMoe BF16 backward k=", k, " exceeds the UB budget (kernel needs ",
+                ubFootprint, " bytes, have ", ubBudget, ")");
+
+    const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
+    TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=
+                    savedStateLayout.totalBytes,
+                "MegaMoe BF16 training_saved_state is too small: need ", savedStateLayout.totalBytes, " bytes");
+    const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
+                                                                                static_cast<uint32_t>(expertPerRank));
+    const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(tiling, splitExperts, platform_.aic * 2);
+    auto backwardWorkspace = AllocateBackwardWorkspace(backwardLayout, gradY);
+
+    // P5 unpermutes and sums packed dX into every gradX token row; P6 writes
+    // every TopK route once. The kernel overwrites every non-empty expert's
+    // weight-gradient plane and clears only the experts whose effective row
+    // count is zero, so none of these outputs needs a full pre-clear here.
+    auto gradX = torch::empty({m, k}, gradY.options());
+    auto gradTopkWeights = torch::empty_like(topkWeights);
+    auto gradWeight1 = torch::empty_like(weight1);
+    auto gradWeight2 = torch::empty_like(weight2);
+    ClearWindowControl();
+
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+    const uint32_t block_dim = platform_.aic;
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+    deepep::megamoe::bench::AlignLaunch(stream.stream());
+#endif
+    if (timer.defined()) {
+        mega_moe_bf16_backward_timer_kernel_do(
+            block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights), ptr(weight1), ptr(weight2),
+            ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1), ptr(gradWeight2), ptr(trainingSavedState),
+            ptr(dispatchOutput), ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
+            splitExperts, ptr(timer));
+    } else {
+        mega_moe_bf16_backward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(gradY), ptr(topkWeights),
+                                         ptr(weight1), ptr(weight2), ptr(gradX), ptr(gradTopkWeights), ptr(gradWeight1),
+                                         ptr(gradWeight2), ptr(trainingSavedState), ptr(dispatchOutput),
+                                         ptr(backwardWorkspace), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_,
+                                         splitExperts);
+    }
+    for (const auto* tensor : {&gradY, &topkWeights, &weight1, &weight2}) {
+        c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+    }
+    if (stream.unwrap() != context_stream_) {
+        c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
+    }
+    // Rebuilt dispatch and hook-restored storage can belong to a different stream.
+    allocations_.RecordIfForeign(trainingSavedState);
+    if (!source_replay) allocations_.RecordIfForeign(dispatchOutput);
+    return {gradX, gradTopkWeights, gradWeight1, gradWeight2, timer};
+}
+
+}  // namespace deepep::megamoe::bf16
+
+namespace deepep::megamoe {
+
+int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                                  bool replay)
+{
+    // Reuse the forward dimension validation and reserve space for FP32 dP.
+    (void)w8a8_training_buffer_size(world, experts, tokens, topk, hidden, false);
+    return MegaMoeTrainW8A8::PeerLayout(world, tokens, hidden, topk, experts, 1, replay).total;
+}
+
+W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn,
+                                   int64_t topk, int64_t experts, int64_t world, const torch::Tensor& like,
+                                   uint64_t ffts, int64_t ranks_per_node)
+    : platform_(GetPlatformInfo()),
+      rank_(aclshmem_my_pe()),
+      world_(world),
+      ranks_per_node_(ranks_per_node),
+      max_tokens_(max_tokens),
+      hidden_(hidden),
+      ffn_(ffn),
+      topk_(topk),
+      experts_(experts),
+      window_bytes_(bytes),
+      ffts_(ffts)
+{
+    const int64_t required = w8a8_backward_buffer_size(world, experts, max_tokens, topk, hidden);
+    TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
+                "W8A8BackwardPlan ranks_per_node must divide EP");
+    TORCH_CHECK(rank_ < world_ && address && bytes >= required && ffn >= 256 && ffn <= 4096 && ffn % 128 == 0,
+                "Invalid W8A8 backward plan");
+    CheckTensor(like, 2, "W8A8 input");
+    auto* window = reinterpret_cast<void*>(address);
+    const auto control = MegaMoeTrainW8A8::PeerLayout(world_, max_tokens_, hidden_, topk_, experts_, 1).xq;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(window, required, 0, control));
+    std::vector<uint64_t> addresses(world_);
+    FillPeerAddresses(addresses.data(), window, world_);
+    // Order initialization after prior uses of a recycled allocation on the plan's stream.
+    peers_ = torch::from_blob(addresses.data(), {world}, torch::kInt64).to(like.device(), torch::kInt64);
+    peers_stream_ = c10_npu::getCurrentNPUStream(like.get_device()).unwrap();
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
+    torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
+    torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
+    const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
+    const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
+    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
+    const std::vector<torch::Tensor>& home_weights)
+{
+    using namespace MegaMoeTrainW8A8;
+    const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
+    const int64_t n = dy.size(0), r = maps.size(0);
+    const bool raw = dispatch.scalar_type() == torch::kBFloat16;
+    const bool recompute = compressed.empty();
+    TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_) &&
+                    std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
+                "Invalid W8A8 backward shape or activation limit");
+    TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
+    const auto p_type = packed_p.scalar_type();
+    TORCH_CHECK(p_type == torch::kFloat32 || p_type == torch::kBFloat16, "Invalid W8A8 route weight dtype");
+    auto check = [&](const torch::Tensor& t, torch::IntArrayRef dimensions, torch::ScalarType dtype, const char* name) {
+        CheckTensor(t, dimensions.size(), name);
+        TORCH_CHECK(t.device() == peers_.device() && t.sizes() == dimensions && t.scalar_type() == dtype, name,
+                    " must match the W8A8 backward shape");
+    };
+    constexpr auto fp8 = c10::ScalarType::Float8_e4m3fn;
+    constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
+    check(dy, {n, h}, torch::kBFloat16, "dY");
+    check(packed_p, {r}, p_type, "packed route weights");
+    TORCH_CHECK(token_pair.empty() || token_pair.size() == 2, "W8A8 token-axis X needs data and scales");
+    TORCH_CHECK(!source_replay || (raw && token_pair.empty()), "Native redispatch requires source BF16 X");
+    if (!token_pair.empty()) {
+        const int64_t len = token_pair[0].numel();
+        TORCH_CHECK(len % (64 * h) == 0 && len >= r * h && len <= AlignUp(r + 63 * e, int64_t{64}) * h,
+                    "Invalid expert-padded token-axis X length");
+        check(token_pair[0], {len}, fp8, "token-axis X");
+        check(token_pair[1], {len / 32}, e8m0, "token-axis X scales");
+    }
+    if (source_replay) {
+        check(dispatch, {n, h}, torch::kBFloat16, "source X");
+        TORCH_CHECK(PeerLayout(world_, max_tokens_, h, k, e, 1, true).total <= uint64_t(window_bytes_),
+                    "W8A8 backward window is too small for native redispatch");
+    } else if (raw) {
+        TORCH_CHECK(!scales && token_pair.empty(), "Canonical BF16 X supplies both quantization directions");
+        check(dispatch, {r, h}, torch::kBFloat16, "canonical BF16 X");
+    } else if (scales) {
+        check(dispatch, {r, h}, fp8, "dispatched X");
+        check(*scales, {r, h / 32}, e8m0, "dispatched X scales");
+    } else {
+        TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
+    }
+    const auto mapStride = maps.size(1);
+    TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
+    check(maps, {r, mapStride}, torch::kInt32, "route metadata");
+    check(offsets, {e + 1}, torch::kInt32, "expert offsets");
+
+    TORCH_CHECK(weight_pairs.size() == (recompute ? 6 : 4), "Wrong weight directions for W8A8 backward");
+    check(weight_pairs[0], {e, h, 2 * f}, fp8, "W1 dgrad");
+    check(weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
+    check(weight_pairs[2], {e, f, h}, fp8, "W2 dgrad");
+    check(weight_pairs[3], {e, f, h / 64, 2}, e8m0, "W2 dgrad scales");
+    if (recompute) {
+        check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
+        check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
+    } else {
+        TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
+        for (size_t i = 0; i < 4; ++i) {
+            check(compressed[i], {r, i % 2 == 0 ? f : f / 32}, i % 2 == 0 ? fp8 : e8m0, "saved Gate/Up");
+        }
+        for (size_t i = 4; i < compressed.size(); ++i) {
+            check(compressed[i], {r, f / 8}, torch::kUInt8, "saved clipping mask");
+        }
+    }
+
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto address = [](const torch::Tensor& tensor) { return reinterpret_cast<uint64_t>(tensor.data_ptr()); };
+    auto inputAddress = [&](const torch::Tensor& tensor) {
+        inputs.RecordIfForeign(tensor);
+        return address(tensor);
+    };
+    // Scratch and outputs are allocated and last used here on the launch stream.
+    std::vector<torch::Tensor> temporaries;
+    auto scratch = [&](torch::IntArrayRef shape, torch::ScalarType dtype) {
+        const auto& tensor = temporaries.emplace_back(torch::empty(shape, dy.options().dtype(dtype)));
+        return address(tensor);
+    };
+
+    auto dx = torch::empty_like(dy);
+    auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
+    const int64_t home = balance_map ? e / 2 : e;
+    TrainParams a{};
+    if (balance_map) {
+        check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
+        TORCH_CHECK(world_ == 8 && e == 2 * home && home > 0 && home <= 32 && h % 256 == 0 && f % 256 == 0,
+                    "Invalid FlexBal tile dimensions");
+        const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
+        const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;
+        TORCH_CHECK(balance_epoch > 0 && balance_offset >= 0 && uint64_t(balance_offset) >= minimum &&
+                    balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),
+                    "Invalid FlexBal gradient window");
+        TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
+        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
+        a.replica = inputAddress(*replica);
+        a.balanceMap = inputAddress(*balance_map);
+        a.balanceOffset = balance_offset;
+        a.balanceEpoch = balance_epoch;
+    }
+    if (!home_weights.empty()) {
+        TORCH_CHECK(balance_map && home_weights.size() == 4, "Home planes require four FlexBal dgrad tensors");
+        check(home_weights[0], {home, h, 2 * f}, fp8, "home W1 dgrad");
+        check(home_weights[1], {home, h, f / 32, 2}, e8m0, "home W1 dgrad scales");
+        check(home_weights[2], {home, f, h}, fp8, "home W2 dgrad");
+        check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
+        for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
+    }
+    auto dw1 = torch::empty({home, 2 * f, h}, dy.options());
+    auto dw2 = torch::empty({home, h, f}, dy.options());
+    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && !udma_stages &&
+                                      !recompute && n % 64 == 0;
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant);
+    a.shared = local.args;
+    a.rank = rank_;
+    a.world = world_;
+    a.ranksPerNode = ranks_per_node_;
+    a.tokens = n;
+    a.maxTokens = max_tokens_;
+    a.hidden = h;
+    a.ffn = f;
+    a.topk = k;
+    a.experts = e;
+    a.capacity = r;
+    a.mapStride = mapStride;
+    a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
+    a.generation = ++generation_;
+    a.limit = static_cast<float>(limit);
+    a.topkWeightType = p_type == torch::kFloat32;
+    if (stream.unwrap() != peers_stream_) {
+        c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
+    }
+    a.peers = address(peers_);
+    a.udmaStages = udma_stages;
+    a.dispatchBf16 = dispatch_bf16;
+    a.x = inputAddress(dy);
+    a.packedP = inputAddress(packed_p);
+    if (raw) {
+        if (source_replay) a.replaySourceX = inputAddress(dispatch);
+        if (dispatch_bf16) {
+            a.replayRows = source_replay ? scratch({r, h}, torch::kBFloat16) : inputAddress(dispatch);
+        } else if (!source_replay) {
+            a.replayRows = inputAddress(dispatch);
+        }
+        if (recompute || !dispatch_bf16) {
+            a.xq = scratch({r, h}, fp8);
+            a.sx = scratch({r, h / 32}, e8m0);
+        }
+    } else if (scales) {
+        a.xq = inputAddress(dispatch);
+        a.sx = inputAddress(*scales);
+    }
+    a.maps = inputAddress(maps);
+    a.offsets = inputAddress(offsets);
+    a.w1b = inputAddress(weight_pairs[0]);
+    a.s1b = inputAddress(weight_pairs[1]);
+    a.w2b = inputAddress(weight_pairs[2]);
+    a.s2b = inputAddress(weight_pairs[3]);
+    if (recompute) {
+        a.w1 = inputAddress(weight_pairs[4]);
+        a.s1 = inputAddress(weight_pairs[5]);
+        a.gate = scratch({r, f}, torch::kBFloat16);
+        a.up = scratch({r, f}, torch::kBFloat16);
+    } else {
+        a.gateq = inputAddress(compressed[0]);
+        a.sqg = inputAddress(compressed[1]);
+        a.upq = inputAddress(compressed[2]);
+        a.squ = inputAddress(compressed[3]);
+        if (limit > 0) {
+            a.gateHigh = inputAddress(compressed[4]);
+            a.upLow = inputAddress(compressed[5]);
+            a.upHigh = inputAddress(compressed[6]);
+        }
+    }
+    a.output = address(dx);
+    a.dpOutput = address(dp);
+    a.dw1 = address(dw1);
+    a.dw2 = address(dw2);
+    // Receive BF16 dY for token-direction quantization independently of dHp.
+    if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
+    // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.
+    // Recompute mode retains dHp and forms the products during row reduction.
+    a.db = scratch({r, f}, torch::kBFloat16);
+    a.hp = recompute ? a.db : scratch({r, f}, torch::kBFloat16);
+    // Expert-local feature-format dY is overwritten by dX after dW2 drains.
+    a.packedY = scratch({r, h}, torch::kBFloat16);
+    a.dzq = scratch({r, 2 * f}, torch::kUInt8);
+    a.sz = scratch({r, 2 * f / 32}, torch::kUInt8);
+    const int64_t padded = AlignUp(r + e * 63, int64_t{64});
+    a.tokenXProvided = !token_pair.empty();
+    a.xt = a.tokenXProvided ? inputAddress(token_pair[0]) : scratch({padded * h}, torch::kUInt8);
+    a.sxt = a.tokenXProvided ? inputAddress(token_pair[1]) : scratch({padded * h / 32}, torch::kUInt8);
+    a.dt = scratch({padded * h}, torch::kUInt8);
+    a.sdt = scratch({padded * h / 32}, torch::kUInt8);
+    a.zt = scratch({padded * 2 * f}, torch::kUInt8);
+    a.szt = scratch({padded * 2 * f / 32}, torch::kUInt8);
+    a.bt = scratch({padded * f}, torch::kUInt8);
+    a.sbt = scratch({padded * f / 32}, torch::kUInt8);
+    const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
+    const int64_t flags =
+        e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (a.shared.w1 ? 3 * platform_.aic : 0);
+    a.pipeline = scratch({flags * 16}, torch::kInt32);
+    auto timer = capture_timer
+                     ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute)
+                     : torch::Tensor{};
+    auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
+    auto launch = &mega_moe_w8a8_backward_do;
+#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
+    const bool flexbal = a.balanceMap != 0;
+    // Backward has the saved maps sliced to live rows. On the P1 balanced
+    // placement this is 32768, even with a larger forward receive window.
+    if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
+        UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
+                     bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
+                     bool(a.dispatchBf16), bool(a.topkWeightType), flexbal)) launch = &mega_moe_w8a8_backward_tuned_do;
+#endif
+#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
+    deepep::megamoe::bench::AlignLaunch(stream.stream());
+#endif
+    launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
+    return {dx, dp, dw1, dw2, timer};
+}
+
+}  // namespace deepep::megamoe

@@ -1,0 +1,22 @@
+# Copyright (c) 2026, Lu Lu
+# Modified by SimpleBright_Man 2026
+
+include VERSION CMakeLists.txt build_support.py dependencies.lock.json
+include LICENSE
+include .gitmodules
+include requirements-dev.txt pytest.ini
+include requirements-build.txt
+recursive-include cmake *.cmake CMakeLists.txt
+recursive-include csrc *.cpp *.hpp *.h
+recursive-include docs *.md
+recursive-include scripts *.py *.sh
+include third-party/*.md third-party/*.LICENSE
+prune third-party/shmem
+prune third-party/catlass
+prune deep_ep/.native-build
+prune deep_ep/.libs
+recursive-exclude deep_ep *.so *.so.*
+exclude deep_ep/_build_info.json
+recursive-include experiments/megamoe *.sh *.py *.cpp *.hpp *.cmake CMakeLists.txt *.json *.md *.txt *.LICENSE
+include experiments/megamoe/variants/row-ready.patch
+include experiments/__init__.py

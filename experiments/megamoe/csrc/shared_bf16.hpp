@@ -1,0 +1,116 @@
+// Copyright (c) 2026, Lu Lu
+#pragma once
+#include "host_utils.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
+
+namespace deepep::megamoe {
+// Kept alive until the launch is enqueued on the stream that allocated the workspace.
+struct SharedBF16Launch {
+    MegaMoeImpl::SharedBF16Args args{};
+    std::vector<torch::Tensor> scratch;
+
+    SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
+                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
+                     bool allowBackwardTokenQuant = false)
+    {
+        if (tensors.empty()) return;
+        const size_t base = backward ? 6 : 4;
+        bool mx = tensors.size() != base;
+        const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
+        const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant && !recompute &&
+                                            tensors.size() == base + 6;
+        TORCH_CHECK(!mx || useRoutedQuantizedX || quantizeBackwardTokens ||
+                        tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
+                    "Incomplete shared MXFP8 expert state");
+        const int64_t m = like.size(0), h = like.size(1);
+        const auto& w2 = tensors[2];
+        CheckTensor(w2, 3, "shared_l2_weights");
+        const int64_t f = w2.size(2);
+        TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2, "shared expert width must be a multiple of 64");
+        auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
+            const auto& tensor = tensors[idx];
+            CheckTensor(tensor, shape.size(), name);
+            TORCH_CHECK(
+                tensor.device() == like.device() && tensor.scalar_type() == torch::kBFloat16 && tensor.sizes() == shape,
+                name, " must match the local BF16 shared expert");
+            inputs.RecordIfForeign(tensor);
+            return reinterpret_cast<uint64_t>(tensor.data_ptr());
+        };
+        auto temp = [&](at::IntArrayRef shape) {
+            return reinterpret_cast<uint64_t>(scratch.emplace_back(torch::empty(shape, like.options())).data_ptr());
+        };
+        args.m = m;
+        args.h = h;
+        args.f = f;
+        args.limit = limit;
+        args.recompute = recompute;
+        args.x = input(0, {m, h}, "shared X");
+        args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
+        args.w2 = input(2, {1, h, f}, "shared_l2_weights");
+        args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
+        if (!mx || backward) args.activation = temp({m, f});
+        if (backward) {
+            args.dy = reinterpret_cast<uint64_t>(like.data_ptr());
+            args.dh = temp({m, f});
+            args.dz = temp({2, m, f});
+            args.dxGate = temp({m, h});
+            args.dxUp = temp({m, h});
+            args.dw1 = input(4, {1, 2 * f, h}, "shared dW1");
+            args.dw2 = input(5, {1, h, f}, "shared dW2");
+        } else {
+            args.output = temp({m, h});
+        }
+        if (mx) {
+            size_t index = base;
+            auto operand = [&](int64_t rows, int64_t k) -> MegaMoeImpl::SharedMXPair {
+                const auto& q = tensors[index++];
+                const auto& scale = tensors[index++];
+                TORCH_CHECK(q.device() == like.device() && scale.device() == like.device() && q.is_contiguous() &&
+                                scale.is_contiguous() && q.scalar_type() == at::kFloat8_e4m3fn &&
+                                scale.scalar_type() == at::kByte && q.sizes() == at::IntArrayRef({rows, k}) &&
+                                scale.sizes() == at::IntArrayRef({rows, k / 32}),
+                            "Invalid shared MXFP8 operand");
+                inputs.RecordIfForeign(q);
+                inputs.RecordIfForeign(scale);
+                return {reinterpret_cast<uint64_t>(q.data_ptr()), reinterpret_cast<uint64_t>(scale.data_ptr())};
+            };
+            auto quantBuffer = [&](int64_t elements) -> MegaMoeImpl::SharedMXPair {
+                auto bytes = [&](int64_t n) {
+                    return reinterpret_cast<uint64_t>(
+                        scratch.emplace_back(torch::empty({n}, like.options().dtype(torch::kUInt8))).data_ptr());
+                };
+                return {bytes(elements), bytes(elements / 32)};
+            };
+            if (!backward || recompute) {
+                args.useRoutedQuantizedX = useRoutedQuantizedX;
+                args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
+                args.mxW1 = operand(2 * f, h);
+            }
+            if (backward) {
+                int64_t pad = (m + 63) / 64 * 64;
+                args.mxDy = operand(m, h);
+                args.mxW1T = operand(2 * h, f);
+                args.mxW2T = operand(f, h);
+                args.quantizeBackwardTokens = quantizeBackwardTokens;
+                args.mxXToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
+                args.mxDyToken = quantizeBackwardTokens ? quantBuffer(h * pad) : operand(h, pad);
+                args.mxDz = quantBuffer(2 * m * f);
+                args.mxDzToken = quantBuffer(2 * f * pad);
+                args.mxActivationToken = quantBuffer(f * pad);
+            } else {
+                args.mxW2 = operand(h, f);
+                args.mxActivation = quantBuffer(m * f);
+                TORCH_CHECK(blocks > 0, "Shared forward requires the launch block count");
+                args.waveFlags = reinterpret_cast<uint64_t>(
+                    scratch
+                        .emplace_back(torch::empty(
+                            {static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks + (m + 255) / 256,
+                             MegaMoeImpl::INT_CACHELINE},
+                            like.options().dtype(torch::kInt32)))
+                        .data_ptr());
+            }
+        }
+    }
+};
+}  // namespace deepep::megamoe

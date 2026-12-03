@@ -1,0 +1,14 @@
+# Copyright (c) 2026, Lu Lu
+# Modified by nino888 2026
+
+# Keep source and documentation line endings stable across Windows and Linux.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary
+*.whl binary
+# Preserve upstream whitespace in the hashed CATLASS/TLA header snapshot.
+csrc/direct/vendor/** whitespace=-blank-at-eol
+# Unified diff context lines carry a literal space even on empty lines.
+experiments/megamoe/variants/*.patch whitespace=-blank-at-eol
