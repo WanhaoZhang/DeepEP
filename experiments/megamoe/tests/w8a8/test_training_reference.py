@@ -183,7 +183,9 @@ def test_autograd_shared_save_and_native_replay(
         token_pair,
         dispatch_bf16,
         udma_stages,
+        transpose_weight_grad,
     ):
+        assert transpose_weight_grad == legacy
         assert not dispatch_bf16
         assert source_replay and not token_pair
         assert scale is None and source.data_ptr() == x.data_ptr()
@@ -205,7 +207,7 @@ def test_autograd_shared_save_and_native_replay(
                 assert (shared[3] == 42).all()
             shared[4].fill_(4)
             shared[5].fill_(5)
-        return dy, torch.ones_like(p), *(torch.ones_like(w) for w in canonical), None
+        return dy, torch.ones_like(p), *(torch.ones_like(w).bfloat16() for w in (w1, w2)), None
 
     monkeypatch.setattr(op, "_launch_forward", launch)
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
@@ -237,6 +239,7 @@ def test_autograd_shared_save_and_native_replay(
     prepared = None
     if use_prepared:
         w1, w2 = (w.detach().float().requires_grad_() for w in (w1, w2))
+
         def snapshot(w):
             forward = w.detach().bfloat16()
             dgrad = forward.transpose(-1, -2).contiguous()
@@ -252,6 +255,7 @@ def test_autograd_shared_save_and_native_replay(
             w2.zero_()
     owner.shared_backward = None
     grads = torch.autograd.grad(y, (x, p, w1, w2, sw1, sw2), torch.ones_like(y))
+    assert grads[2].stride() == w1.stride() and grads[3].stride() == w2.stride()
     for grad, expected in zip(grads, (2 if framework_backward else 1, 1, 1, 1, 4, 5), strict=True):
         assert (grad == expected).all()
 

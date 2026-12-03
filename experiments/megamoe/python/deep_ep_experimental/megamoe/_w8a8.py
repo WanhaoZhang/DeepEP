@@ -78,8 +78,11 @@ def prepare_weights(w1, w2, weight_quant):
     if weight_quant not in ("2d", "1d"):
         raise ValueError("weight_quant must be '2d' or '1d'")
     if w1.device != w2.device or any(
-        w.ndim != 3 or not w.shape[0] or w.dtype not in (torch.bfloat16, torch.float32)
-        or any(size == 0 or size % 64 for size in w.shape[-2:]) for w in (w1, w2)
+        w.ndim != 3
+        or not w.shape[0]
+        or w.dtype not in (torch.bfloat16, torch.float32)
+        or any(size == 0 or size % 64 for size in w.shape[-2:])
+        for w in (w1, w2)
     ):
         raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
     legacy, _ = _routed_weight_layout(w1, w2)
@@ -320,8 +323,19 @@ class W8A8Function(torch.autograd.Function):
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
-            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x,
-            capture is not None, shared, prepared
+            owner,
+            x,
+            ids,
+            p,
+            w1,
+            w2,
+            out,
+            limit,
+            not recompute,
+            owner.save_dispatched_x,
+            capture is not None,
+            shared,
+            prepared,
         )
         if finish_forward is not None:
             sy, shared_z = finish_forward()
@@ -460,13 +474,12 @@ class W8A8Function(torch.autograd.Function):
                 token_pair,
                 ctx.dispatch_bf16,
                 owner._udma_stages,
+                ctx.legacy_weights,
             )
             if capture is not None:
                 capture.backward = timer
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        if ctx.legacy_weights:
-            dw1, dw2 = dw1.transpose(-1, -2), dw2.transpose(-1, -2)
         return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None
 
 

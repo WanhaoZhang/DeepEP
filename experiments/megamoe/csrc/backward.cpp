@@ -233,7 +233,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages)
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
@@ -315,9 +315,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
     auto dx = torch::empty_like(dy);
     auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
-    auto dw1 = torch::empty({e, 2 * f, h}, dy.options());
-    auto dw2 = torch::empty({e, h, f}, dy.options());
+    auto dw1 = torch::empty({e, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h}, dy.options());
+    auto dw2 = torch::empty({e, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
     TrainParams a{};
+    a.transposeWeightGrad = transpose_weight_grad;
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared);
     a.shared = local.args;
     a.rank = rank_;
@@ -416,8 +417,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
     if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
         UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
-                     bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
-                     bool(a.dispatchBf16), bool(a.topkWeightType))) launch = &mega_moe_w8a8_backward_tuned_do;
+                      bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX), bool(a.dispatchBf16),
+                      bool(a.topkWeightType)))
+        launch = &mega_moe_w8a8_backward_tuned_do;
 #endif
 #ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
     deepep::megamoe::bench::AlignLaunch(stream.stream());
