@@ -736,39 +736,59 @@ __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* id
     if (mask & 4) asc_atomic_add(errors + 2, 1);
 }
 
-// Every online forward and backward enters this same EP8 exchange. A bad
-// input or different microbatch order is visible to all ranks before anyone
-// enters a data-dependent collective. The second fence retires peer readers.
+// The admission epoch also signals that its signature and flags are readable.
+// Two slots retain the preceding packet until all ranks enter the next round.
 __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, int rank,
                                         uint64_t signature, GM_ADDR routeFlags, int32_t localError)
 {
     using namespace MegaMoeBalance;
     constexpr int world = 8;
+    constexpr uint32_t packetWords = 4;  // signature lo/hi, error flags, publication epoch
+    constexpr uint32_t nextEpochWord = 2 * packetWords;
+    constexpr uint32_t failureWord = nextEpochWord + 1;
+    static_assert(kAdmissionOffset + (failureWord + 1) * sizeof(uint32_t) <= kRankWindowBytes);
     auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peerContext);
-    GM_ADDR regions[world];
-    for (int peer = 0; peer < world; ++peer)
-        regions[peer] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[peer]) + offset;
+    auto* local = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[rank] + offset + kAdmissionOffset);
+    auto* failureAddress = reinterpret_cast<__gm__ int32_t*>(local + failureWord);
     const int lane = get_block_idx() * get_subblockdim() + get_subblockid();
-    const int workers = get_block_num() * get_subblockdim();
     if (lane == 0) {
-        auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[rank] + kAdmissionOffset);
+        const uint32_t epoch = ReadGmByPassDCache(local + nextEpochWord) + 1U;
+        const uint32_t slot = (epoch & 1U) * packetWords;
+        auto* row = local + slot;
         WriteGmByPassDCache(row, static_cast<uint32_t>(signature));
         WriteGmByPassDCache(row + 1, static_cast<uint32_t>(signature >> 32));
         const int flags = routeFlags ? ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(routeFlags)) : 0;
         WriteGmByPassDCache(row + 2, static_cast<uint32_t>(localError ? 8 : flags));
+        DataSyncBarrier<MemDsbT::ALL>();
+        WriteGmByPassDCache(row + 3, epoch);
+        DataSyncBarrier<MemDsbT::ALL>();
+
+        uint32_t lo = 0, hi = 0;
+        int32_t failure = 0;
+        for (int peer = 0; peer < world; ++peer) {
+            auto* packet = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[peer] + offset + kAdmissionOffset) +
+                           slot;
+            while (ReadGmByPassDCache(packet + 3) != epoch) {}
+            DataSyncBarrier<MemDsbT::ALL>();
+            const uint32_t peerLo = ReadGmByPassDCache(packet), peerHi = ReadGmByPassDCache(packet + 1);
+            int32_t code = ReadGmByPassDCache(packet + 2);
+            if (peer == 0) {
+                lo = peerLo;
+                hi = peerHi;
+            } else if (code == 0 && (peerLo != lo || peerHi != hi)) {
+                code = 9;
+            }
+            if (code != 0 && failure == 0) failure = -(16 + peer * 16 + code);
+        }
+        // A rank can publish epoch+2 only after all peers have published epoch+1,
+        // which requires every peer to have finished reading this slot.
+        WriteGmByPassDCache(local + nextEpochWord, epoch);
+        WriteGmByPassDCache(failureAddress, failure);
+        DataSyncBarrier<MemDsbT::ALL>();
     }
-    CrossRankBarrier(regions, 512, rank, world, lane, workers);
-    auto* root = reinterpret_cast<__gm__ uint32_t*>(regions[0] + kAdmissionOffset);
-    const uint32_t lo = ReadGmByPassDCache(root), hi = ReadGmByPassDCache(root + 1);
-    int failure = 0;
-    for (int peer = 0; peer < world; ++peer) {
-        auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[peer] + kAdmissionOffset);
-        int code = ReadGmByPassDCache(row + 2);
-        if (code == 0 && (ReadGmByPassDCache(row) != lo || ReadGmByPassDCache(row + 1) != hi)) code = 9;
-        if (code != 0 && failure == 0) failure = -(16 + peer * 16 + code);
-    }
-    CrossRankBarrier(regions, 512, rank, world, lane, workers);
-    return failure;
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+    return ReadGmByPassDCache(failureAddress);
 }
 
 } // namespace
