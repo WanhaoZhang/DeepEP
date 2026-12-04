@@ -510,6 +510,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                         bool replayPerExpert)
 {
+    const bool prepareDyOnReplayLane = !UsesWholeDxRows() && !UsesBackwardUdma();
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -593,8 +594,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // quantization needs the incoming BF16 rows from every replay producer.
         if (sub == 0) {
             if (replayPerExpert) {
-                // Prepare token-axis dY while AIV1 replays X for this expert.
-                PrepareDExpert(e);
+                // The column-tile Combine lane can use the replay window to return dX.
+                // AIV1 prepares token-axis dY after publishing its replay in this path.
+                if (!prepareDyOnReplayLane) PrepareDExpert(e);
                 for (uint32_t producer = 0; producer < workers; ++producer) {
                     WaitFlagValue(REPLAY_READY, 0, producer, visit + 1);
                 }
@@ -611,6 +613,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     ReplaySourceRows(worker, workers, e, true, visit, &combineExpert, &combineSequence, early ? &window : nullptr);
                 }
                 if (!early || window.more) publishReplay();
+                if (prepareDyOnReplayLane) PrepareDExpert(e);
             } else {
                 PrepareDExpert(e);
             }
