@@ -347,21 +347,6 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
     return state, q1, allocations
 
 
-def _saved_gate_up_planes(raw, rows, ffn, limit):
-    # Planes are capacity-strided; autograd keeps their active row prefix.
-    capacity = raw.shape[0]
-    widths = (ffn, ffn, ffn // 32, ffn // 32) + ((ffn // 8,) * 3 if limit else ())
-    pieces = raw.view(-1).split([capacity * width for width in widths])
-    gate, up, gs, us, *masks = [plane.view(capacity, width)[:rows] for plane, width in zip(pieces, widths)]
-    return (
-        gate.view(torch.float8_e4m3fn),
-        gs.view(torch.float8_e8m0fnu),
-        up.view(torch.float8_e4m3fn),
-        us.view(torch.float8_e8m0fnu),
-        *masks,
-    )
-
-
 def quantize_dispatched_x(x, expert_counts, recompute):
     """Pack expert-local X for wgrad. Each expert starts a new 32-row scale group."""
     import torch.nn.functional as F
@@ -537,8 +522,6 @@ class W8A8Function(torch.autograd.Function):
                 else:
                     rows = int(ctx.backward_layout.item())
                 maps = routes[:rows]
-                if not ctx.recompute:
-                    saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
                 token_pair = () if token is None else (token, ts)
                 if ctx.rebuild_dispatch is not None:
                     padded_rows = sum((n + 63) // 64 * 64 for n in counts)

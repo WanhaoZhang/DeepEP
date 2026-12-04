@@ -243,6 +243,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t n = dy.size(0), r = maps.size(0);
     const bool raw = dispatch.scalar_type() == torch::kBFloat16;
     const bool recompute = compressed.empty();
+    const bool packed_gate_up = compressed.size() == 1;
     TORCH_CHECK(!admission_pending_, "Previous W8A8 backward admission has not been resolved");
     TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
@@ -294,6 +295,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     if (recompute) {
         check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
         check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
+    } else if (packed_gate_up) {
+        const auto& saved = compressed.front();
+        CheckTensor(saved, 2, "packed saved Gate/Up");
+        TORCH_CHECK(saved.size(0) >= r && saved.size(0) % 32 == 0, "Invalid packed Gate/Up capacity");
+        const int64_t bytes_per_row = 2 * (f + f / 32) + (limit > 0 ? 3 * (f / 8) : 0);
+        check(saved, {saved.size(0), bytes_per_row}, torch::kUInt8, "packed saved Gate/Up");
     } else {
         TORCH_CHECK(compressed.size() == (limit > 0 ? 7 : 4), "Incomplete saved W8A8 Gate/Up");
         for (size_t i = 0; i < 4; ++i) {
@@ -407,6 +414,23 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         a.s1 = inputAddress(weight_pairs[5]);
         a.gate = scratch({r, f}, torch::kBFloat16);
         a.up = scratch({r, f}, torch::kBFloat16);
+    } else if (packed_gate_up) {
+        // Forward stores these planes at capacity strides. Only the live rows
+        // are consumed, so no per-plane tensor views are needed for launch.
+        const auto& saved = compressed.front();
+        const uint64_t capacity = saved.size(0);
+        const uint64_t value_bytes = capacity * f;
+        const uint64_t scale_bytes = capacity * (f / 32);
+        a.gateq = inputAddress(saved);
+        a.upq = a.gateq + value_bytes;
+        a.sqg = a.upq + value_bytes;
+        a.squ = a.sqg + scale_bytes;
+        if (limit > 0) {
+            const uint64_t mask_bytes = capacity * (f / 8);
+            a.gateHigh = a.squ + scale_bytes;
+            a.upLow = a.gateHigh + mask_bytes;
+            a.upHigh = a.upLow + mask_bytes;
+        }
     } else {
         a.gateq = inputAddress(compressed[0]);
         a.sqg = inputAddress(compressed[1]);
