@@ -44,7 +44,8 @@ class DeviceRankPlan:
             self.check_status()
 
     def check_status(self):
-        status = self._work[-8:].cpu().tolist()
+        packet = self._work[-16:].cpu().tolist()
+        status = packet[8:]
         check_admission(min(status))
         if -2 in status:
             raise ValueError("Fixed owner execution exceeds max_recv_tokens")
@@ -53,6 +54,7 @@ class DeviceRankPlan:
         # Fixed-owner ablations exercise the same physical-slot executor as online placement.
         self.is_identity = not any(status) and not self._fixed_owner
         self.uses_physical |= not self.is_identity
+        self.receive_counts = packet[:8]
 
     @cached_property
     def snapshot(self):

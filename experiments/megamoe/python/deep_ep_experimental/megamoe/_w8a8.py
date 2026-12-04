@@ -451,9 +451,14 @@ class W8A8Function(torch.autograd.Function):
         dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
         scales = state.scales if owner.save_dispatched_x else None
         token = ts = None
-        layout = state.counts if ctx.rebuild_dispatch is not None else offsets[-1:]
-        ctx.backward_layout = layout.to("cpu", non_blocking=True)
-        ctx.counts_ready = torch.npu.current_stream().record_event()
+        receive_counts = getattr(placement, "receive_counts", None)
+        ctx.backward_rows = None
+        if receive_counts is not None and placement.uses_physical and ctx.rebuild_dispatch is None:
+            ctx.backward_rows = receive_counts[owner._runtime.rank]
+        else:
+            layout = state.counts if ctx.rebuild_dispatch is not None else offsets[-1:]
+            ctx.backward_layout = layout.to("cpu", non_blocking=True)
+            ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
             buffers.extend(t for t in (dispatch, scales, token, ts) if t is not None)
         if shared_z is not None:
@@ -515,12 +520,14 @@ class W8A8Function(torch.autograd.Function):
                 finish_shared = None
                 if sw1 is not None and ctx.shared_backward is not None:
                     finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
-                ctx.counts_ready.synchronize()
-                if ctx.rebuild_dispatch is not None:
-                    counts = ctx.backward_layout.tolist()
-                    rows = sum(counts)
-                else:
-                    rows = int(ctx.backward_layout.item())
+                rows = ctx.backward_rows
+                if rows is None:
+                    ctx.counts_ready.synchronize()
+                    if ctx.rebuild_dispatch is not None:
+                        counts = ctx.backward_layout.tolist()
+                        rows = sum(counts)
+                    else:
+                        rows = int(ctx.backward_layout.item())
                 maps = routes[:rows]
                 token_pair = () if token is None else (token, ts)
                 if ctx.rebuild_dispatch is not None:

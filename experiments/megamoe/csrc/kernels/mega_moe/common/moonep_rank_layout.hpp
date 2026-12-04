@@ -49,13 +49,14 @@ constexpr uint32_t kRankCountOffset = 512 + kRankBlocks * 64;
 constexpr uint32_t kAdmissionOffset = kRankCountOffset + kMaxWorld * kMaxHomeExperts * 4;
 constexpr uint32_t kRankWindowBytes = kAdmissionOffset + 64;
 struct RankWorkspace {
-    int sources, prefix, balance, transfers, alloc, boundaries, slots, coreCounts, status, size;
+    int sources, prefix, balance, transfers, alloc, boundaries, slots, coreCounts, receiveCounts, status, size;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
     constexpr explicit RankWorkspace(int e)
         : sources(0), prefix(8*e), balance(prefix+e), transfers(balance+8),
           alloc(transfers+64), boundaries(alloc+8*e), slots(boundaries+8*e),
-          coreCounts(slots+8*e), status(coreCounts+56*(e+8)), size(status+8) {}
+          coreCounts(slots+8*e), receiveCounts(coreCounts+56*(e+8)),
+          status(receiveCounts+8), size(status+8) {}
 };
 } // namespace MegaMoeBalance

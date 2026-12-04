@@ -65,7 +65,7 @@ class TimerCapture:
             from .protocol import RANK_PLANNER_LANES, RANK_PLANNER_MARKS
 
             words = 2 * RANK_PLANNER_LANES * len(RANK_PLANNER_MARKS)
-            raw = self.rank_workspace[-8 - words:-8].detach().cpu().contiguous().numpy()
+            raw = self.rank_workspace[-16 - words:-16].detach().cpu().contiguous().numpy()
             raw.astype("<i4", copy=False).tofile(directory / f"rank_{rank}_planner_time.bin")
             manifest["planner_marks"] = RANK_PLANNER_MARKS
         native = Path(_C.__file__)

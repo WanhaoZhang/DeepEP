@@ -1436,19 +1436,19 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             WriteGmByPassDCache(mapping + d * (2 * epn) + epn + j, copy);
             if (copy >= 0) status = 1;
         }
+        int64_t received = 0;
         for (int e = 0; e < E; ++e) {
             int slot = e / epn == d ? e % epn : -1;
             for (int j = 0; j < epn; ++j)
                 if (selected_experts_ub.GetValue(j) == e) slot = epn + j;
-            if (slot < 0 && ReadGmByPassDCache(base + ws.alloc + d * E + e) > 0) status = -1;
+            const int32_t assigned = ReadGmByPassDCache(base + ws.alloc + d * E + e);
+            if (slot < 0 && assigned > 0) status = -1;
+            received += assigned;
             WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
         }
-        if (fixed_owner) {
-            int64_t received = 0;
-            for (int e = d * epn; e < (d + 1) * epn; ++e)
-                received += ReadGmByPassDCache(base + ws.alloc + d * E + e);
-            if (received > capacity) status = -2;
-        }
+        if (fixed_owner && received > capacity) status = -2;
+        WriteGmByPassDCache(base + ws.receiveCounts + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d,
+                            static_cast<int32_t>(received));
         WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
@@ -2065,7 +2065,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_BARRIER(RETIRE_LOCAL);
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (capture) {
-        auto* row = reinterpret_cast<__gm__ uint64_t*>(base + ws.status) + core_idx * MegaMoeBalance::kRankMarkCount;
+        auto* row = reinterpret_cast<__gm__ uint64_t*>(base + ws.receiveCounts) + core_idx * MegaMoeBalance::kRankMarkCount;
         for (int i = 0; i < MegaMoeBalance::kRankMarkCount; ++i) WriteGmByPassDCache(row + i, cycles[i]);
     }
 #endif
