@@ -302,7 +302,8 @@ def test_autograd_shared_save_and_native_replay(
 def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     epochs = []
-    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])))
+    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])),
+                            _mx_publications={})
     mapping = torch.zeros(1, dtype=torch.int32)
     q1 = (torch.zeros(1), torch.zeros(1))
     q2 = (torch.zeros(1), torch.zeros(1))
@@ -311,11 +312,15 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     q1[0].add_(1)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
     implementation._publish_mx(owner, q2, q1, mapping)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    q2[0].data = q2[0].clone()
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    implementation._publish_mx(owner, (q1[0].clone(), q1[1]), q2, mapping, cacheable=True)
 
-    assert epochs == [1, 1, 2, 3, 0, 3]
+    assert epochs == [1, 1, 2, 3, 0, 2, 3, 4, 5]
 
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
@@ -361,7 +366,7 @@ def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch
         assert pack(owner, untracked, w2, cacheable=True) is not pack(owner, untracked, w2, cacheable=True)
 
 
-def test_resident_replica_storage_is_shared_across_directions_with_private_launch_flags():
+def test_resident_replica_directions_use_disjoint_payload_and_tags_with_private_launch_flags():
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda mapping, ready, push, cache: mapping)
     owner = SimpleNamespace(_balance=balance, _mx_replica_scratch=None, fuse_shared_and_redispatch=True,
@@ -371,17 +376,23 @@ def test_resident_replica_storage_is_shared_across_directions_with_private_launc
     def planes(widths):
         return tuple((torch.empty((1, rows, cols)), torch.empty((1, rows, cols // 32))) for rows, cols in widths)
 
-    first = implementation._physical_weight_planes(
-        owner, mapping, *planes(((512, 768), (768, 256))), direct_home=True, cacheable=True
-    )
-    second = implementation._physical_weight_planes(
-        owner, mapping, *planes(((768, 512), (256, 768))), direct_home=True, cacheable=True
-    )
+    def execution(backward):
+        widths = ((768, 512), (256, 768)) if backward else ((512, 768), (768, 256))
+        return implementation._physical_weight_planes(owner, mapping, *planes(widths), direct_home=True,
+                                                      cacheable=True, backward=backward)
+
+    first, second = execution(False), execution(True)
     for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
-        assert forward.data_ptr() == backward.data_ptr()
-        assert forward.shape != backward.shape
+        assert forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()
+        assert forward.numel() == 2 * backward.numel()
+        assert forward[1:].data_ptr() == backward.data_ptr() + backward.numel() * backward.element_size()
+        forward[1:].fill_(7)
+        backward.fill_(11)
+        assert torch.all(forward[1:] == 7)
     assert first[2][1] is not second[2][1]
-    assert first[2][2] is second[2][2]
+    assert first[2][2] is execution(False)[2][2]
+    assert second[2][2] is execution(True)[2][2]
+    assert first[2][2].data_ptr() != second[2][2].data_ptr()
     assert first[2][2].shape == (2, 1, 2, 8)
 
 
