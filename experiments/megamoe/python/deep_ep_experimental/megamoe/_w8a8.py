@@ -101,21 +101,29 @@ def _shared_w1_transposed(w1):
     return _shared_operand(torch.cat((gate.T, up.T)))
 
 
+def _shared_weight_snapshot(owner, weights, backward):
+    if any(weight.is_inference() for weight in weights):
+        return None, None
+    snapshot = tuple((weight._version, weight.data_ptr()) for weight in weights)
+    cached = owner._mx_shared_weight_planes.get(backward)
+    if cached is not None:
+        sources, saved_snapshot, _, _, _ = cached
+        if snapshot == saved_snapshot and all(source() is weight for source, weight in zip(sources, weights)):
+            return snapshot, cached
+    return snapshot, None
+
+
 def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
     weights = (w1, w2)
-    snapshot = None
-    if cacheable and all(not weight.is_inference() for weight in weights):
-        snapshot = tuple((weight._version, weight.data_ptr()) for weight in weights)
+    snapshot, cached = _shared_weight_snapshot(owner, weights, backward) if cacheable else (None, None)
+    if cached is not None:
+        _, _, planes, producer, ready = cached
         stream = torch.npu.current_stream(w1.device)
-        cached = owner._mx_shared_weight_planes.get(backward)
-        if cached is not None:
-            sources, saved_snapshot, planes, producer, ready = cached
-            if snapshot == saved_snapshot and all(source() is weight for source, weight in zip(sources, weights)):
-                if stream != producer:
-                    stream.wait_event(ready)
-                    for plane in planes:
-                        plane.record_stream(stream)
-                return planes
+        if stream != producer:
+            stream.wait_event(ready)
+            for plane in planes:
+                plane.record_stream(stream)
+        return planes
 
     if backward:
         planes = (*_shared_w1_transposed(w1), *_shared_operand(w2[0].T))
@@ -123,6 +131,7 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
         planes = (*_shared_operand(w1), *_shared_operand(w2))
     if snapshot is not None:
         # The two layouts are immutable snapshots with separate readiness events.
+        stream = torch.npu.current_stream(w1.device)
         owner._mx_shared_weight_planes[backward] = (
             tuple(ref(weight) for weight in weights), snapshot, planes, stream, stream.record_event()
         )
@@ -715,26 +724,30 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     raise ValueError("Average execution count exceeds max_recv_tokens")
                 timer_capture = getattr(buffer, "_timer_capture", None)
                 outputs = buffer._balance.rank_outputs(ids, timer_capture is not None)
+                prepare_shared = bool(shared) and buffer.shared_forward is None and buffer.shared_precision == "mxfp8"
+                cache_shared = prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
+                home_planes = shared_planes = weights_ready = None
+                if cache_shared:
+                    _, cached = _shared_weight_snapshot(buffer, (sw1, sw2), backward=False)
+                    if cached is not None:
+                        _, _, shared_planes, _, weights_ready = cached
                 # Independent of placement. Quantize immutable home weights while the
-                # caller runs the rank planner; sparse publication joins both streams.
-                stream = buffer._weight_stream
-                stream.wait_stream(caller)
-                with torch.no_grad(), torch.npu.stream(stream):
-                    w1.record_stream(stream)
-                    w2.record_stream(stream)
-                    home_planes = None
-                    if prepared is None:
-                        home = (w1.transpose(-1, -2), w2.transpose(-1, -2)) if legacy else (w1, w2)
-                        home_planes = tuple(_block_quant(weight)[:2] for weight in home)
-                    shared_planes = None
-                    if shared and buffer.shared_forward is None and buffer.shared_precision == "mxfp8":
-                        sw1.record_stream(stream)
-                        sw2.record_stream(stream)
-                        shared_planes = _shared_weight_planes(
-                            buffer, sw1, sw2, cacheable=prepared is not None and buffer.fuse_shared_and_redispatch,
-                        )
-                    weights_ready = stream.record_event()
-                    forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
+                # caller runs the rank planner. Cached planes already carry a readiness event.
+                if prepared is None or (prepare_shared and shared_planes is None):
+                    stream = buffer._weight_stream
+                    stream.wait_stream(caller)
+                    with torch.no_grad(), torch.npu.stream(stream):
+                        if prepared is None:
+                            w1.record_stream(stream)
+                            w2.record_stream(stream)
+                            home = (w1.transpose(-1, -2), w2.transpose(-1, -2)) if legacy else (w1, w2)
+                            home_planes = tuple(_block_quant(weight)[:2] for weight in home)
+                        if prepare_shared:
+                            sw1.record_stream(stream)
+                            sw2.record_stream(stream)
+                            shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
+                        weights_ready = stream.record_event()
+                forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
                 parallel = (shared_planes is not None and buffer.fuse_shared_and_redispatch
                             and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
                             and not buffer.dispatch_bf16 and not buffer.flexbal_fixed_owner)
