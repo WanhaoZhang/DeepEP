@@ -76,9 +76,9 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
     }
 }
 
-__aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count)
+__aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
-    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, 1);
+    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
 }
 
 // Owner AIV0 lanes produce both dX and dP in the fused MTE path. Publish the
@@ -234,14 +234,33 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
-__aicore__ inline void FusedTrain::RecomputeGateUp()
+__aicore__ inline void FusedTrain::ReplayBeforeDispatch()
+{
+    const uint32_t worker = VCore() / 2, workers = GetBlockNum();
+    for (uint32_t e = 0; e < a.experts; ++e) {
+        const uint32_t rows = Rows(e);
+        if (rows) {
+            MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, rows, UINT32_MAX, 256,
+                                                256, 0, 0, 0x2000);
+            ReplaySourceRows(worker, workers, e, true);
+        }
+        // Each producer advances through experts, including those with no rows.
+        PublishFlag(REPLAY_READY, 0, worker, e + 1);
+    }
+    WaitWorkers(REPLAY_READY, 0, workers, a.experts);
+}
+
+__aicore__ inline void FusedTrain::RecomputeGateUp(bool waitForReplay)
 {
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t start = Begin(e), m = Rows(e);
+        Scheduler scheduler(Catlass::GemmCoord{m, a.ffn, a.hidden}, Catlass::MatrixCoord{256U, 256U});
+        const uint32_t jobs = scheduler.GetCoreLoops();
+        if (GetBlockIdx() >= jobs) continue;
+        if (waitForReplay) WaitWorkers(REPLAY_READY, 0, GetBlockNum(), e + 1);
         uint32_t sequence = 0;
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_RECOMPUTE, e, 0, m);
-        Scheduler scheduler(Catlass::GemmCoord{m, a.ffn, a.hidden}, Catlass::MatrixCoord{256U, 256U});
-        for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
+        for (uint32_t job = GetBlockIdx(); job < jobs; job += GetBlockNum()) {
             const auto coord = scheduler.GetBlockCoord(job);
 
             for (uint32_t half = 0; half < 2; ++half) {
@@ -597,9 +616,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 // The column-tile Combine lane can use the replay window to return dX.
                 // AIV1 prepares token-axis dY after publishing its replay in this path.
                 if (!prepareDyOnReplayLane) PrepareDExpert(e);
-                for (uint32_t producer = 0; producer < workers; ++producer) {
-                    WaitFlagValue(REPLAY_READY, 0, producer, visit + 1);
-                }
+                WaitWorkers(REPLAY_READY, 0, workers, visit + 1);
             }
             PrepareXExpert(e, false);
         } else {
@@ -998,15 +1015,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     if (a.balanceMap && replayByExpert && a.shared.mxDy.data && !UsesBackwardUdma() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
-    const bool startFromSavedX = a.saveMode == kSaveNone && !a.replayRows && !a.replaySourceX && !shared;
+    const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX;
+    const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
-        Zero(a.pipeline, (flags + (shared ? 3 * GetBlockNum() : 0)) * 64);
+        Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.
     if (shared) MegaMoeSharedBF16::Fence();
     if constexpr (g_coreType == AIV) {
-        if (startFromSavedX) VectorPublish();
+        if (startRecomputeEarly) VectorPublish();
         {
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
             PublishDy();
@@ -1029,14 +1047,18 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
         if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
-        // Routed dHp needs dY alone. Feed it while the other lane prepares shared gradients.
-        if (shared && VCore() % 2) DispatchTiles();
         if (VCore() % 2) {
-            if (!replayByExpert &&
-                (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
-                PrepareRawRows(worker, GetBlockNum());
+            if (replayBeforeDispatch) {
+                ReplayBeforeDispatch();
+                DispatchTiles();
+            } else {
+                if (shared) DispatchTiles();
+                if (!replayByExpert &&
+                    (a.replaySourceX || (a.replayRows && (a.saveMode == kSaveNone || !a.dispatchBf16)))) {
+                    PrepareRawRows(worker, GetBlockNum());
+                }
+                if (shared && !replayByExpert) PublishFlag(REPLAY_READY, 0, worker, 1);
             }
-            if (shared && !replayByExpert) PublishFlag(REPLAY_READY, 0, worker, 1);
         } else if (shared) {
             PrepareSharedGradientInputs();
             if (splitReplicaWeights) {
@@ -1044,9 +1066,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 pullWeights(0);
             }
         }
-        if (!shared && !startFromSavedX) VectorPublish();
-        if (!shared && VCore() % 2) DispatchTiles();
-        if (shared && (a.replayRows || a.replaySourceX) && !replayByExpert)
+        if (!shared && !startRecomputeEarly) VectorPublish();
+        if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
+        if (shared && a.replayRows && !replayBeforeDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
@@ -1119,11 +1141,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         cubeGemm = &routedGemm;
         if (!shared)
             CubeWait();
-        else if ((a.replayRows || a.replaySourceX) && a.saveMode == kSaveNone)
+        else if (a.replayRows && a.saveMode == kSaveNone && !replayBeforeDispatch)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
-        if (a.saveMode == MegaMoeTrainW8A8::kSaveNone) RecomputeGateUp();
+        if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
         dw1Expert_ = 0;
         priorityDw1_ = bool(a.balanceMap);
         SelectDw1Expert();

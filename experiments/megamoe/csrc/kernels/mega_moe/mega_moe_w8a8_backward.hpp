@@ -229,7 +229,9 @@ private:
     template <class Visit>
     __aicore__ inline void ForEachExpertPeerRange(uint32_t expert, uint32_t worker, uint32_t workers,
                                                   const Visit& visit) const;
+    __aicore__ inline void QuantizeReplayRows(uint32_t first, uint32_t count);
     __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
+    __aicore__ inline void ReplayBeforeDispatch();
     __aicore__ inline void ComputeSharedDhp();
     __aicore__ inline void ComputeStreamedSharedGradients();
     __aicore__ inline void PrepareSharedGradientInputs();
@@ -287,7 +289,7 @@ private:
     __aicore__ inline uint64_t FlagAddress(uint32_t section, uint32_t e, uint32_t worker) const;
     __aicore__ inline void PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
     __aicore__ inline void WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
-    __aicore__ inline void WaitWorkers(uint32_t section, uint32_t e, uint32_t count);
+    __aicore__ inline void WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value = 1);
 
     using WavePlan = MegaMoeImpl::StagedBackwardWavePlan<256>;
     struct ExpertPeerEnds {
@@ -303,7 +305,7 @@ private:
     __aicore__ inline void DispatchTiles();
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns);
-    __aicore__ inline void RecomputeGateUp();
+    __aicore__ inline void RecomputeGateUp(bool waitForReplay);
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
     // FlexBal stores replicas in the second half. Visit that half first on
@@ -595,6 +597,10 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                         SendNextDx(*sendVisit, *sendSeq, false);
                 }
             }
+            if (a.dispatchBf16 && a.saveMode == kSaveNone) {
+                SyncFunc<HardEvent::MTE3_MTE2>();
+                QuantizeReplayRows(base + first, end - first);
+            }
         });
     } else {
         // The same worker copies and feature-quantizes each whole-rank replay batch.
@@ -604,6 +610,13 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
         }
     }
     PipeBarrier<PIPE_ALL>();
+}
+
+__aicore__ inline void FusedTrain::QuantizeReplayRows(uint32_t first, uint32_t count)
+{
+    const uint64_t offset = uint64_t(first) * a.hidden;
+    MegaMoeSharedBF16::QuantizeFeatures(a.replayRows + offset * sizeof(bfloat16_t),
+                                        MegaMoeSharedBF16::Offset({a.xq, a.sx}, offset), count, a.hidden, 0, 1);
 }
 
 __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t workers)
@@ -618,9 +631,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {
         const uint32_t remaining = activeRows - first;
         const uint32_t count = remaining < kReplayBatchRows ? remaining : kReplayBatchRows;
-        const uint64_t offset = uint64_t(first) * a.hidden;
-        MegaMoeSharedBF16::QuantizeFeatures(a.replayRows + offset * sizeof(bfloat16_t),
-                                            MegaMoeSharedBF16::Offset({a.xq, a.sx}, offset), count, a.hidden, 0, 1);
+        QuantizeReplayRows(first, count);
     }
 }
 

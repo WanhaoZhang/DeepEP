@@ -265,7 +265,7 @@ python -m pip show ascend-deepep
 
 `build.sh` 默认开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_TIMER`，自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器，`DEEPEP_MEGAMOE_TIMER=OFF` 可关闭设备打点。已激活 Conda 时，脚本优先使用该环境的运行库。
 
-BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。默认 `OFF` 时五段远端通信都使用 MTE。设为 `ON` 后，`SymmBuffer` 的默认选择如下。
+BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
