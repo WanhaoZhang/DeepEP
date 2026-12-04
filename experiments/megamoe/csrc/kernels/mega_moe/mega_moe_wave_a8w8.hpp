@@ -1449,6 +1449,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
         {
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+            const bool packed = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+                                replica_.desc && !params_.tilingData->udmaStages && shared_ && shared_->mxW2.data &&
+                                commonConfig_.sharedExpertNum == 0 && commonConfig_.topK == kPackedForwardRoutes &&
+                                commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols && commonConfig_.tokenNum == 4096 &&
+                                worldSize_ == 8 && tokenUnpermuteConfig_.sharedOutput &&
+                                tokenUnpermuteConfig_.sharedDownReady;
+            if (packed) {
+                UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_);
+            } else
 #if DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE
             if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
                 if (params_.tilingData->bs == 4096 && k_ == 7168 && params_.tilingData->hiddenDim == 5120 &&
