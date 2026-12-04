@@ -132,6 +132,7 @@ private:
     // Per-Cube cursor, initialized at backward entry before any use.
     bool priorityDw1_;
     __aicore__ inline void SelectDw1Expert();
+    __aicore__ inline uint32_t FirstDw1Job() const;
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;

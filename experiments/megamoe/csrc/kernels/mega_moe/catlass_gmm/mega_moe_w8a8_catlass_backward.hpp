@@ -194,7 +194,8 @@ public:
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
-    __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0) {}
+    __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
+                              uint32_t = 0xffffffffU) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, uint32_t = 0xffffffffU) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool) {}

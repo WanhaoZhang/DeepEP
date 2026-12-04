@@ -688,6 +688,25 @@ __aicore__ inline void FusedTrain::SelectDw1Expert()
     }
 }
 
+__aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
+{
+    const uint32_t block = GetBlockIdx();
+    const uint32_t tiles = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
+    if (!a.balanceMap || !a.admission || priorityDw1_ || dw1Expert_ >= a.experts / 2 ||
+        GetBlockNum() != 32 || tiles % 32 != 16) {
+        return block;
+    }
+    // For this tile remainder, half the Cubes receive one extra job per
+    // expert. Assign it to the half with the smaller preceding K workload.
+    uint32_t extraK[2]{};
+    for (uint32_t e = 0; e < dw1Expert_; ++e) {
+        if (!gradientTiles_.SharedHome(e)) {
+            extraK[extraK[0] > extraK[1]] += (Rows(e) + 63U) / 64U;
+        }
+    }
+    return extraK[0] > extraK[1] ? (block ^ 16U) : block;
+}
+
 // Cursor state is private to each Cube. Ready flags are immutable until the
 // invocation drains; remember validated producers rather than rescanning them.
 __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
@@ -723,7 +742,7 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
         }
         ++dw1Expert_;
         SelectDw1Expert();
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
     }
@@ -856,7 +875,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     // dX has already waited for every producer's dZ. Drain the remaining
     // disjoint output tiles in expert order, waiting once for X and once for FIX.
-    for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = GetBlockIdx()) {
+    for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = FirstDw1Job()) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
@@ -865,6 +884,11 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
+        if (a.balanceMap && a.admission && !priorityDw1_ && dw1Expert_ < a.experts / 2) {
+            // Local tiles need only the FIX retirement at the end of the expert.
+            // Keep the same tile order while reusing the GEMM views for the range.
+            cubeGemm->Run(params, dw1Job_, UINT32_MAX, 0, scheduler.GetCoreLoops());
+        } else
 #if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
         if (!a.balanceMap && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 && a.ffn == 2560 && a.experts == 8) {
             cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad);
@@ -1164,7 +1188,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         dw1Expert_ = 0;
         priorityDw1_ = bool(a.balanceMap);
         SelectDw1Expert();
-        dw1Job_ = GetBlockIdx();
+        dw1Job_ = FirstDw1Job();
         dw1GradReady_ = 0;
         dw1XReady_ = 0;
         ComputeDBTiles();
