@@ -1017,8 +1017,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     if (a.balanceMap && replayByExpert && a.shared.mxDy.data && !UsesBackwardUdma() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
-    const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX;
-    const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && (replayBeforeDispatch || !a.replayRows);
+    // Physical FlexBal slots use the legacy recompute replay handshake.
+    const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX && !a.balanceMap;
+    const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared &&
+                                     (replayBeforeDispatch || (!a.replayRows && !a.replaySourceX));
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
@@ -1070,7 +1072,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (!shared && !startRecomputeEarly) VectorPublish();
         if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
-        if (shared && a.replayRows && !replayBeforeDispatch && !replayByExpert)
+        if (shared && (a.replayRows || a.replaySourceX) && !replayBeforeDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         uint32_t combineExpert = 0, combineSequence = 0;
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
@@ -1143,7 +1145,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         cubeGemm = &routedGemm;
         if (!shared)
             CubeWait();
-        else if (a.replayRows && a.saveMode == kSaveNone && !replayBeforeDispatch)
+        else if ((a.replayRows || a.replaySourceX) && a.saveMode == kSaveNone && !replayBeforeDispatch)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
