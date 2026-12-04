@@ -10,6 +10,7 @@ enum class SharedWaveFlag : uint32_t { InputHandshake, GateUpDone, ActivationDon
 enum class Bf16SharedForwardFlag : uint32_t { RouteReady, GateUpDone, RoutedTileSubmitted, ActivationDone, Count };
 constexpr uint32_t kBf16SharedDownRows = 128;
 constexpr uint32_t kBf16SharedDownColumns = 256;
+constexpr uint32_t kMxSharedBackwardRows = 256;
 // One dense shared MLP on local tokens. Gate and Up occupy separate [M,F] planes.
 struct SharedBF16Args {
     uint64_t x, w1, w2, gateUp, activation, output;

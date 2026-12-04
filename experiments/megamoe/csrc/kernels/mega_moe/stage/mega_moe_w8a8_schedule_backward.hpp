@@ -961,7 +961,7 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         TokenQuantRows(s.dy, s.mxDyToken.data, s.mxDyToken.scale, s.h, worker, workers, s.m, 0, 0);
         PipeBarrier<PIPE_ALL>();
     }
-    const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+    const uint32_t groupRows = s.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows : MegaMoeImpl::kBf16SharedDownRows;
     const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.f + 255) / 256;
     auto* dhp = reinterpret_cast<__gm__ int32_t*>(s.waveFlags);
     auto* dz = dhp + groups * MegaMoeImpl::INT_CACHELINE;
@@ -1006,7 +1006,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients()
 {
     const auto& s = a.shared;
     const uint32_t workers = GetBlockNum(), core = GetBlockIdx();
-    const uint32_t groupRows = s.mxDy.data ? 256U : MegaMoeImpl::kBf16SharedDownRows;
+    const uint32_t groupRows = s.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows : MegaMoeImpl::kBf16SharedDownRows;
     const uint32_t groups = (s.m + groupRows - 1) / groupRows, columns = (s.h + 255) / 256;
     auto* ready = reinterpret_cast<__gm__ int32_t*>(s.waveFlags) + groups * MegaMoeImpl::INT_CACHELINE;
     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
@@ -1073,7 +1073,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                                      (replayBeforeDispatch || (!a.replayRows && !a.replaySourceX));
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
-        Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0)) * 64);
+        const uint32_t counterRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
+                                                       : MegaMoeImpl::kBf16SharedDownRows;
+        const uint64_t sharedCounters = shared ? 2ULL * ((a.shared.m + counterRows - 1) / counterRows) : 0;
+        Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.
     if (shared) MegaMoeSharedBF16::Fence();
