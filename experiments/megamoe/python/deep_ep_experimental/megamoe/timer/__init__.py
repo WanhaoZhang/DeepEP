@@ -1,11 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
-"""Training Timer capture and offline decoding; no Torch/NPU imports on import."""
-
-from .training import TrainingTimerSession
-
-__all__ = ["TrainingTimerSession", "parse_rank_list"]
+"""Offline timer decoding; no Torch/NPU imports."""
 
 
 def parse_rank_list(value, limit):

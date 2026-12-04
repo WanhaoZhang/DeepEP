@@ -9,7 +9,6 @@ import importlib
 import json
 from pathlib import Path
 import re
-from types import SimpleNamespace
 
 import pytest
 
@@ -407,93 +406,3 @@ def test_forward_wave_protocol_rejects_missing_wave(timer, tmp_path):
     path.write_bytes(raw.tobytes())
     with pytest.raises(ValueError, match="invalid Wave ID"):
         timer.decode(path, 0)
-
-
-def test_training_session_filters_calls_without_touching_buffer(timer, tmp_path):
-    from deep_ep_experimental.megamoe.timer import TrainingTimerSession
-
-    session = TrainingTimerSession(tmp_path, global_rank=3, steps=(12,), layers=(2,), ranks=(3,))
-    for settings in (
-        dict(step=12, layer=2, microbatch=0, active=False),
-        dict(step=13, layer=2, microbatch=0),
-        dict(step=12, layer=3, microbatch=0),
-        dict(step=12, layer=2, microbatch=1),
-    ):
-        with session.capture(None, **settings) as marker:
-            assert marker is None
-    other_rank = TrainingTimerSession(tmp_path, global_rank=0, steps=(12,), layers=(2,), ranks=(3,))
-    with other_rank.capture(None, step=12, layer=2, microbatch=0) as marker:
-        assert marker is None
-    assert session.pending_count == 0
-    assert session.flush() == ()
-    assert not list(tmp_path.iterdir())
-
-
-def test_training_session_exports_reverse_microbatches_with_profiler_labels(timer, tmp_path, monkeypatch):
-    import numpy as np
-
-    from deep_ep_experimental import megamoe
-    from deep_ep_experimental.megamoe.timer import TrainingTimerSession, training
-
-    class TimerTensor:
-        device = "npu:0"
-
-        def __init__(self, values):
-            self.values = values
-
-        def detach(self):
-            return self
-
-        def cpu(self):
-            assert synchronized
-            return self
-
-        def contiguous(self):
-            return self
-
-        def numpy(self):
-            return np.array(self.values, dtype="<i8")
-
-    synchronized = []
-    monkeypatch.setattr(training, "npu_api", lambda: SimpleNamespace(synchronize=synchronized.append))
-    native = tmp_path / "_C.so"
-    native.write_bytes(b"host")
-    native.with_name("libmegamoe_kernel.so").write_bytes(b"device")
-    monkeypatch.setattr(megamoe, "_C", SimpleNamespace(timer_enabled=True, __file__=str(native)), raising=False)
-    buffer = SimpleNamespace(need_grad=True, _runtime=SimpleNamespace(rank=1, world_size=8), _check_ready=lambda: None)
-    session = TrainingTimerSession(tmp_path / "traces", global_rank=9, steps=(12,), layers=(2,), ranks=(9,),
-                                   microbatches=(0, 1), max_captures=2)
-
-    captures, markers = [], []
-    for microbatch in (0, 1):
-        with session.capture(buffer, step=12, layer=2, microbatch=microbatch) as marker:
-            cap = buffer._timer_capture
-            cap.claim()
-            raw, _ = raw_buffer(timer)
-            cap.forward = TimerTensor(raw)
-            captures.append(cap)
-            markers.append(marker)
-        assert buffer._timer_capture is None
-    assert session.pending_count == 2
-    assert session.flush() == ()
-    assert synchronized == []
-    with session.capture(buffer, step=12, layer=2, microbatch=0) as marker:
-        assert marker is None
-
-    for microbatch in (1, 0):
-        cap = captures[microbatch]
-        cap.begin_backward()
-        raw, _ = raw_buffer(timer, phase=1)
-        cap.backward = TimerTensor(raw)
-        before = len(synchronized)
-        (exported,) = session.flush(parse=microbatch == 0)
-        assert synchronized[before:] == ["npu:0"]
-        assert session.pending_count == microbatch
-        manifest = json.loads((exported / "rank_1_capture.json").read_text())
-        assert manifest["phases"] == ["forward", "backward"]
-        assert manifest["metadata"] == dict(global_rank=9, step=12, layer=2, microbatch=microbatch, chunk=0,
-                                            call_id=microbatch, profiler_label=markers[microbatch])
-        assert (exported / "rank_1_backward_trace.json").exists() == (microbatch == 0)
-        assert (exported / "rank_1_forward_time.bin").is_file()
-        assert cap.forward is None and cap.backward is None
-    assert session.flush() == ()
