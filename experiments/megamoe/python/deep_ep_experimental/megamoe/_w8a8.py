@@ -301,7 +301,6 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         replica[0] if replica else None,
         home,
         admission,
-        execution is not None,
     )
     if execution is not None:
         # Only synchronize the planner stream for the public admission result.
@@ -607,10 +606,6 @@ def validate_inputs(buffer, bs, x, ids, p):
 def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if w1 is None:
         return ()
-    early = getattr(placement, "early_shared", None)
-    if early is not None:
-        placement.early_shared = None
-        return early
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
     if owner.shared_precision == "mxfp8":
         prepared = getattr(placement, "shared_weight_planes", None)
@@ -717,15 +712,6 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     execution = _physical_weight_planes(
                         buffer, outputs[1], *pairs, direct_home=True, cacheable=prepared is not None
                     )
-                    with torch.no_grad():
-                        qx = _shared_operand(x)
-                        caller.wait_event(weights_ready)
-                        for tensor in shared_planes:
-                            tensor.record_stream(caller)
-                        # One MX matmul computes both projections. The wave consumes
-                        # plane-major Gate/Up and reuses qx for routed dispatch.
-                        z = _shared_matmul(qx, shared_planes[:2]).view(bs, 2, -1).transpose(0, 1).contiguous()
-                        early_shared = (x, sw1, sw2, z, *qx, *shared_planes)
         except Exception as failure:
             if buffer.flexbal:
                 from ._rank_plan import rank_control
@@ -750,15 +736,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                         for weight in prepared:
                             planner_stream.wait_event(weight.ready)
                     q1, q2 = pairs
-                    # Publish only after admission, on the planner stream. The
-                    # caller can finish shared Gate/Up while the ranks exchange.
+                    # Publish only after admission. The MegaMoE wave then uses
+                    # its routed input quantization for the shared projections.
                     _publish_mx(buffer, q1, q2, mapping, workspace[-8:], cacheable=prepared is not None)
             if parallel:
                 caller.wait_stream(planner_stream)
                 placement.forward_execution = execution
-                placement.early_shared = early_shared
             placement.forward_weights = forward_weights
-            if shared_planes is not None and not parallel:
+            if shared_planes is not None:
                 placement.shared_weight_planes = (shared_planes, weights_ready)
             if timer_capture is not None:
                 timer_capture.rank_workspace = workspace
