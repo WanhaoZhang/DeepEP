@@ -1141,7 +1141,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     using namespace MegaMoeBF16BackwardCatlassImpl;
     Bf16GMMAddrInfo gmmAddrInfo{};
     uint32_t startBlockIdx = 0;
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true> gmm1Params;
+    // Reuse the same B panel across two output row tiles.
+    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, DW1_TILE_M> gmm1Params;
     cumMRows_ = 0;
     preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {

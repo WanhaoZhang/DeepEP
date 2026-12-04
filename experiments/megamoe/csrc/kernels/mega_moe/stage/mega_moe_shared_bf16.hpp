@@ -151,15 +151,22 @@ __aicore__ inline void QuantizeFeatures(uint64_t src, SharedMXPair dst, uint32_t
 }
 
 // Local MLP weights are unscaled BF16. Match the framework's FP32 activation and inclusive clamp gradient.
-template <bool Backward>
+template <bool Backward, bool QuantizeDz = false>
 __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = GetBlockIdx(),
-                                  uint32_t workers = 2 * GetBlockNum(), uint64_t end = UINT64_MAX)
+                                  uint32_t workers = 2 * GetBlockNum(), uint64_t end = UINT64_MAX,
+                                  uint64_t begin = 0)
 {
-    constexpr uint32_t block = 1024;
+    static_assert(!QuantizeDz || Backward);
+    constexpr uint32_t block = QuantizeDz ? 8192 : 1024;
+    constexpr uint32_t planeBytes = block * sizeof(bfloat16_t);
+    using QuantLayout = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout;
+    static_assert(6 * planeBytes <= QuantLayout::gateData);
+    static_assert(block <= QuantLayout::kElements && block % QuantLayout::kColumns == 0);
     const uint64_t size = uint64_t(s.m) * s.f;
-    LocalTensor<bfloat16_t> gate{TPosition::VECIN, 0, block}, up{TPosition::VECIN, 2048, block},
-        grad{TPosition::VECIN, 4096, block}, act{TPosition::VECOUT, 6144, block}, dg{TPosition::VECOUT, 8192, block},
-        du{TPosition::VECOUT, 10240, block};
+    const uint64_t stop = end < size ? end : size;
+    LocalTensor<bfloat16_t> gate{TPosition::VECIN, 0, block}, up{TPosition::VECIN, planeBytes, block},
+        grad{TPosition::VECIN, 2 * planeBytes, block}, act{TPosition::VECOUT, 3 * planeBytes, block},
+        dg{TPosition::VECOUT, 4 * planeBytes, block}, du{TPosition::VECOUT, 5 * planeBytes, block};
     auto g = reinterpret_cast<__ubuf__ bfloat16_t*>(gate.GetPhyAddr());
     auto u = reinterpret_cast<__ubuf__ bfloat16_t*>(up.GetPhyAddr());
     auto dy = reinterpret_cast<__ubuf__ bfloat16_t*>(grad.GetPhyAddr());
@@ -168,8 +175,8 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     auto dzu = reinterpret_cast<__ubuf__ bfloat16_t*>(du.GetPhyAddr());
     const float bound = s.limit > 0 ? s.limit : 0x1.fffffep127f;
     const bool clipped = s.limit > 0;
-    for (uint64_t i = uint64_t(worker) * block; i < size && i < end; i += uint64_t(workers) * block) {
-        const uint32_t count = size - i < block ? size - i : block;
+    for (uint64_t i = begin + uint64_t(worker) * block; i < stop; i += uint64_t(workers) * block) {
+        const uint32_t count = stop - i < block ? stop - i : block;
         const uint16_t vectors = count / 64;  // F is an aligned BF16 GEMM width.
         MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
         MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
@@ -257,6 +264,23 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
             DataCopy(Plane(s.activation)[i], act, count);
             DataCopy(Plane(s.dz)[i], dg, count);
             DataCopy(Plane(s.dz)[size + i], du, count);
+        }
+        if constexpr (QuantizeDz) {
+            // Use the same BF16-rounded UB values kept for token-axis quantization.
+            const auto quantizeDz = [&](LocalTensor<bfloat16_t> values, uint64_t offset) __aicore__ {
+                constexpr uint32_t columns = QuantLayout::kColumns;
+                const uint32_t rows = count / columns, tail = count % columns;
+                auto data = reinterpret_cast<GM_ADDR>(s.mxDz.data);
+                auto scale = reinterpret_cast<GM_ADDR>(s.mxDz.scale);
+                MegaMoeTrainW8A8Vec::TrainMxQuant quant;
+                if (rows) quant.QuantizeTile(values, data, scale, rows, columns, columns, offset, true);
+                if (tail) {
+                    const uint32_t head = rows * columns;
+                    quant.QuantizeOne(values[head], data, scale, tail, tail, offset + head, true);
+                }
+            };
+            quantizeDz(dg, i);
+            quantizeDz(du, size + i);
         }
     }
     PipeBarrier<PIPE_ALL>();

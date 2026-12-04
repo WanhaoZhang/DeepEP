@@ -94,17 +94,20 @@ using ArchTag = Catlass::Arch::Ascend950;
 using RowMajor = Catlass::layout::RowMajor;
 using ColumnMajor = Catlass::layout::ColumnMajor;
 using DispatchPolicy = Catlass::Gemm::MmadPingpong<ArchTag, true, false, 1, false, 2, 2, 2, 2>;
-using L1TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<256>>;
-using L0TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<64>>;
 using BlockScheduler = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 
 constexpr uint32_t L1_TILE_M = 128;
 constexpr uint32_t L1_TILE_N = 256;
 constexpr uint32_t L1_TILE_K = 256;
+constexpr uint32_t DW1_TILE_M = 256;
 constexpr uint32_t SWIGLU_N_HALF = MegaMoeBF16Impl::kSwigluNHalf;
 constexpr uint32_t MAX_SINGLE_MN = L1_TILE_M * L1_TILE_N;
 constexpr uint32_t DUAL_AIV_TARGET = 2;
 static_assert(2U * MAX_SINGLE_MN * sizeof(bfloat16_t) <= ArchTag::UB_SIZE, "The two BF16 GMM tiles must fit in A5 UB");
+
+template <uint32_t TileM>
+using L1TileShapeForM = tla::Shape<tla::Int<TileM>, tla::Int<L1_TILE_N>, tla::Int<L1_TILE_K>>;
+using L1TileShape = L1TileShapeForM<L1_TILE_M>;
 
 // Backward TileCopy selects A/B layouts for transW and the GEMM phase.
 // Data gradients use RowMajor A; weight gradients use ColumnMajor A.
@@ -153,12 +156,13 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, uint32_t TileM = L1_TILE_M>
 class BackwardGroupMatmulParam {
 public:
     using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
-    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShape, L0TileShape, bfloat16_t,
-                                                             bfloat16_t, bfloat16_t, void, TileCopy>;
+    using L0TileShape = tla::Shape<tla::Int<TileM>, tla::Int<L1_TILE_N>, tla::Int<64>>;
+    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeForM<TileM>, L0TileShape,
+                                                          bfloat16_t, bfloat16_t, bfloat16_t, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
         __aicore__ inline explicit BlockMmad(Catlass::Arch::Resource<ArchTag>& r) : BaseBlockMmad(r) {}
@@ -668,7 +672,8 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
 }
 
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true>& gmm1Params,
+template <uint32_t TileM>
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, TileM>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -696,7 +701,7 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
 
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(TileM, L1_TILE_N));
     const uint32_t coreLoops = scheduler.GetCoreLoops();
     const uint32_t startLoopIdx =
         (gmm1Params.blockIdx < startBlockIdx ? gmm1Params.blockIdx + gmm1Params.blockNum : gmm1Params.blockIdx) -
@@ -705,12 +710,12 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += gmm1Params.blockNum) {
         const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
         Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
-        const uint32_t mLoc = blockCoord.m() * L1_TILE_M;
+        const uint32_t mLoc = blockCoord.m() * TileM;
         const uint32_t nLoc = blockCoord.n() * L1_TILE_N;
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW1, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
+                                             actualShape.n(), actualShape.k(), TileM, L1_TILE_N);
 
         auto tensorBlockA =
             tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
