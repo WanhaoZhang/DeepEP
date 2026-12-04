@@ -29,7 +29,7 @@ struct TrainParams {
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;
 };
-static_assert(sizeof(TrainParams) == 560 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 568 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {
