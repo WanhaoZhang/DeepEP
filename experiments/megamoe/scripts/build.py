@@ -28,6 +28,7 @@ def build(root=ROOT, *, rebuild_shmem=False):
     env = dict(os.environ)
     env.setdefault("DEEPEP_NPU_ARCH", lock["target"])
     env.setdefault("DEEPEP_BUILD_MEGAMOE", "ON")
+    env.setdefault("DEEPEP_MEGAMOE_UDMA", env["DEEPEP_BUILD_MEGAMOE"])
     env.setdefault("DEEPEP_MEGAMOE_TIMER", env["DEEPEP_BUILD_MEGAMOE"])
     beta, timer = env["DEEPEP_BUILD_MEGAMOE"], env["DEEPEP_MEGAMOE_TIMER"]
     if beta not in {"ON", "OFF"} or timer not in {"ON", "OFF"} or (beta == "OFF" and timer == "ON"):
