@@ -188,6 +188,7 @@ def test_autograd_shared_save_and_native_replay(
         out.copy_(source)
         state = SimpleNamespace(
             counts=torch.tensor([m], dtype=torch.int32),
+            offsets=torch.tensor([0, m], dtype=torch.int32),
             routes=routes,
             gate_up=torch.zeros(m, 2 * f + 2 * (f // 32), dtype=torch.uint8),
         )
