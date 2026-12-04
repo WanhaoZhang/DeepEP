@@ -44,7 +44,7 @@ class TimerCapture:
             raise RuntimeError("Use one backward per training Timer capture")
         self._backward_started = True
 
-    def export(self, directory, *, parse=True):
+    def export(self, directory, *, parse=True, metadata=None):
         """Synchronize/copy after measurement; preserve raw buffers for offline use."""
         if not self.enabled:
             return None
@@ -56,6 +56,8 @@ class TimerCapture:
         directory.mkdir(parents=True, exist_ok=True)
         rank = self.op._runtime.rank
         manifest = dict(rank=rank, world_size=self.op._runtime.world_size, phases=[], libraries={})
+        if metadata is not None:
+            manifest["metadata"] = metadata
         for name, tensor in (("forward", self.forward), ("backward", self.backward)):
             if tensor is not None:
                 values = tensor.detach().cpu().contiguous().numpy().astype("<i8", copy=False)
