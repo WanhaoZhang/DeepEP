@@ -110,9 +110,8 @@ struct GradientTiles {
         while (ReadGmByPassDCache(flag) != epoch) {}
     }
 
-    // The serial 32x256 strip uses 80 KiB for one BF16 input and two FP32
-    // accumulation planes. Prefetch adds one 16 KiB input buffer.
-    static constexpr uint32_t stripRows = 32;
+    static constexpr uint32_t vectorRows = 32;
+    static constexpr uint32_t vectorElements = vectorRows * kGradTileN;
     // This phase binds raw UB after P1 has drained. No TPipe owns the event pool.
     template <HardEvent event>
     __aicore__ static inline void Fence()
@@ -121,27 +120,30 @@ struct GradientTiles {
         WaitFlag<event>(EVENT_ID0);
     }
 
+    template <uint32_t Rows>
     __aicore__ inline void CopyToUb(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         GlobalTensor<bfloat16_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
         gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopyExtParams cp{stripRows, kGradTileN * 2, (stride - kGradTileN) * 2, 0, 0};
+        DataCopyExtParams cp{Rows, kGradTileN * 2, (stride - kGradTileN) * 2, 0, 0};
         DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
         DataCopyPad(ub, gm, cp, pad);
     }
+    template <uint32_t Rows>
     __aicore__ inline void Load(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         Fence<HardEvent::V_MTE2>();
-        CopyToUb(ub, plane, start, stride);
+        CopyToUb<Rows>(ub, plane, start, stride);
         Fence<HardEvent::MTE2_V>();
     }
+    template <uint32_t Rows>
     __aicore__ inline void Store(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         GlobalTensor<bfloat16_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
         gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopyExtParams cp{stripRows, kGradTileN * 2, 0, (stride - kGradTileN) * 2, 0};
+        DataCopyExtParams cp{Rows, kGradTileN * 2, 0, (stride - kGradTileN) * 2, 0};
         Fence<HardEvent::V_MTE3>();
         DataCopyPad(gm, ub, cp);
         Fence<HardEvent::MTE3_V>();
@@ -185,10 +187,11 @@ struct GradientTiles {
         return true;
     }
 
-    __aicore__ inline void SumTile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
-                                   GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    template <uint32_t Rows, bool Prefetch>
+    __aicore__ inline void SumTileStrips(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
+                                         GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
     {
-        constexpr uint32_t n = stripRows * kGradTileN;
+        constexpr uint32_t n = Rows * kGradTileN;
         LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, n);
         LocalTensor<float> tmp(TPosition::VECCALC, n * sizeof(bfloat16_t), n);
         LocalTensor<float> sum(TPosition::VECCALC, n * (sizeof(bfloat16_t) + sizeof(float)), n);
@@ -199,30 +202,34 @@ struct GradientTiles {
             return Partial(id / slots, id % slots, matrix);
         };
         const auto accumulate = [&](LocalTensor<bfloat16_t> input) __aicore__ {
-            Cast(tmp, input, RoundMode::CAST_NONE, n);
+            for (uint32_t i = 0; i < n; i += vectorElements)
+                Cast(tmp[i], input[i], RoundMode::CAST_NONE, vectorElements);
             PipeBarrier<PIPE_V>();
-            Add(sum, sum, tmp, n);
+            for (uint32_t i = 0; i < n; i += vectorElements)
+                Add(sum[i], sum[i], tmp[i], vectorElements);
             PipeBarrier<PIPE_V>();
         };
-        for (uint32_t j = 0; j < kGradTileM; j += stripRows) {
+        for (uint32_t j = 0; j < kGradTileM; j += Rows) {
             const uint64_t start = uint64_t(row + j) * cols + col;
             if (local) {
-                Load(value, output, start, cols);
-                Cast(sum, value, RoundMode::CAST_NONE, n);
+                Load<Rows>(value, output, start, cols);
+                for (uint32_t i = 0; i < n; i += vectorElements)
+                    Cast(sum[i], value[i], RoundMode::CAST_NONE, vectorElements);
             } else {
-                Duplicate(sum, 0.0f, n);
+                for (uint32_t i = 0; i < n; i += vectorElements)
+                    Duplicate(sum[i], 0.0f, vectorElements);
             }
             PipeBarrier<PIPE_V>();
-            if (prefetchRemote && end - first > 1) {
+            if (Prefetch && end - first > 1) {
                 Fence<HardEvent::V_MTE2>();
-                CopyToUb(value, remote(first), start, cols);
+                CopyToUb<Rows>(value, remote(first), start, cols);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 for (uint32_t i = first; i < end; ++i) {
                     const bool alternate = (i - first) & 1U;
                     WaitFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID1 : EVENT_ID0);
                     if (i + 1 < end) {
                         if (i != first) Fence<HardEvent::V_MTE2>();
-                        CopyToUb(alternate ? value : nextValue, remote(i + 1), start, cols);
+                        CopyToUb<Rows>(alternate ? value : nextValue, remote(i + 1), start, cols);
                         SetFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID0 : EVENT_ID1);
                     }
                     // The next copy can overlap this cast/add. Addition still
@@ -231,15 +238,27 @@ struct GradientTiles {
                 }
             } else {
                 for (uint32_t i = first; i < end; ++i) {
-                    Load(value, remote(i), start, cols);
+                    Load<Rows>(value, remote(i), start, cols);
                     accumulate(value);
                 }
             }
-            Cast(value, sum, RoundMode::CAST_RINT, n);
-            Store(value, output, start, cols);
+            for (uint32_t i = 0; i < n; i += vectorElements)
+                Cast(value[i], sum[i], RoundMode::CAST_RINT, vectorElements);
+            Store<Rows>(value, output, start, cols);
         }
         // The output belongs to this worker until the final write retires.
         Fence<HardEvent::MTE3_S>();
+    }
+
+    __aicore__ inline void SumTile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
+                                   GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    {
+        // The Ascend 950 prefetch path uses 192 KiB of UB with 64-row transfers.
+        if (prefetchRemote) {
+            SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
+        } else {
+            SumTileStrips<vectorRows, false>(table, e, local, matrix, output, row, col, cols);
+        }
     }
 
     struct OwnerQueue {
