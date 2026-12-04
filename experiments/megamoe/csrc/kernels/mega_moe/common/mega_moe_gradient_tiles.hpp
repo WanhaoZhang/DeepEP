@@ -31,10 +31,11 @@ struct GradientTiles {
     uint64_t epochOffset = 0, activeOffset = 0, flagOffset = 0, partialOffset[2]{};
     uint64_t tileCount[2]{};
     uint32_t sharedHomes = 0;
+    bool prefetchRemote = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f)
+                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -44,6 +45,7 @@ struct GradientTiles {
         slots = physical;
         hidden = h;
         ffn = f;
+        prefetchRemote = prefetch;
         const WindowLayout layout(world, h, f, home, slots - home);
         for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
         epochOffset = layout.epochOffset;
@@ -108,9 +110,8 @@ struct GradientTiles {
         while (ReadGmByPassDCache(flag) != epoch) {}
     }
 
-    // Each 32x256 strip uses 80 KiB for one BF16 input and two FP32
-    // accumulation planes. Preserve contributor order and retire four strips
-    // per owner tile before returning the worker to its ready queue.
+    // The serial 32x256 strip uses 80 KiB for one BF16 input and two FP32
+    // accumulation planes. Prefetch adds one 16 KiB input buffer.
     static constexpr uint32_t stripRows = 32;
     // This phase binds raw UB after P1 has drained. No TPipe owns the event pool.
     template <HardEvent event>
@@ -120,15 +121,19 @@ struct GradientTiles {
         WaitFlag<event>(EVENT_ID0);
     }
 
-    __aicore__ inline void Load(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
+    __aicore__ inline void CopyToUb(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         GlobalTensor<bfloat16_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
         gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{stripRows, kGradTileN * 2, (stride - kGradTileN) * 2, 0, 0};
         DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
-        Fence<HardEvent::V_MTE2>();
         DataCopyPad(ub, gm, cp, pad);
+    }
+    __aicore__ inline void Load(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
+    {
+        Fence<HardEvent::V_MTE2>();
+        CopyToUb(ub, plane, start, stride);
         Fence<HardEvent::MTE2_V>();
     }
     __aicore__ inline void Store(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
@@ -187,6 +192,18 @@ struct GradientTiles {
         LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, n);
         LocalTensor<float> tmp(TPosition::VECCALC, n * sizeof(bfloat16_t), n);
         LocalTensor<float> sum(TPosition::VECCALC, n * (sizeof(bfloat16_t) + sizeof(float)), n);
+        LocalTensor<bfloat16_t> nextValue(TPosition::VECCALC, n * (sizeof(bfloat16_t) + 2 * sizeof(float)), n);
+        const uint32_t first = table.offsets[e], end = table.offsets[e + 1];
+        const auto remote = [&](uint32_t i) __aicore__ {
+            const uint32_t id = table.ids[i];
+            return Partial(id / slots, id % slots, matrix);
+        };
+        const auto accumulate = [&](LocalTensor<bfloat16_t> input) __aicore__ {
+            Cast(tmp, input, RoundMode::CAST_NONE, n);
+            PipeBarrier<PIPE_V>();
+            Add(sum, sum, tmp, n);
+            PipeBarrier<PIPE_V>();
+        };
         for (uint32_t j = 0; j < kGradTileM; j += stripRows) {
             const uint64_t start = uint64_t(row + j) * cols + col;
             if (local) {
@@ -196,13 +213,27 @@ struct GradientTiles {
                 Duplicate(sum, 0.0f, n);
             }
             PipeBarrier<PIPE_V>();
-            for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
-                const uint32_t id = table.ids[i];
-                Load(value, Partial(id / slots, id % slots, matrix), start, cols);
-                Cast(tmp, value, RoundMode::CAST_NONE, n);
-                PipeBarrier<PIPE_V>();
-                Add(sum, sum, tmp, n);
-                PipeBarrier<PIPE_V>();
+            if (prefetchRemote && end - first > 1) {
+                Fence<HardEvent::V_MTE2>();
+                CopyToUb(value, remote(first), start, cols);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                for (uint32_t i = first; i < end; ++i) {
+                    const bool alternate = (i - first) & 1U;
+                    WaitFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID1 : EVENT_ID0);
+                    if (i + 1 < end) {
+                        if (i != first) Fence<HardEvent::V_MTE2>();
+                        CopyToUb(alternate ? value : nextValue, remote(i + 1), start, cols);
+                        SetFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID0 : EVENT_ID1);
+                    }
+                    // The next copy can overlap this cast/add. Addition still
+                    // follows the original rank/slot order.
+                    accumulate(alternate ? nextValue : value);
+                }
+            } else {
+                for (uint32_t i = first; i < end; ++i) {
+                    Load(value, remote(i), start, cols);
+                    accumulate(value);
+                }
             }
             Cast(value, sum, RoundMode::CAST_RINT, n);
             Store(value, output, start, cols);

@@ -1001,8 +1001,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
         replica_.Bind(Addr(a.replica));
         replica_.timer = timer_;
+        const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+                                   !UsesBackwardUdma();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
-                            a.experts, a.hidden, a.ffn);
+                            a.experts, a.hidden, a.ffn, prefetchOwner);
         if constexpr (g_coreType == AIV) {
             if (VCore() == 0) {
                 GlobalTensor<int32_t> ends;
