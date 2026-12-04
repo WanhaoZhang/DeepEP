@@ -293,6 +293,18 @@ __aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
     for (uint32_t e = 0; e < a.experts; ++e) ComputeOutputExpert(backward, e);
 }
 
+__aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
+{
+    const uint32_t block = GetBlockIdx();
+    if (!a.admission || !a.balanceMap || a.udmaStages || a.world != 8 || GetBlockNum() != 32 ||
+        a.tokens != 4096 || a.hidden != 7168 || a.ffn != 2560 || a.experts != 16) {
+        return block;
+    }
+    // dW2 has 24 leftover jobs. The frozen shape's dX experts have eight.
+    // Assign complementary remainder bands and rotate both across expert slots.
+    return (block + (expert % 4U) * 8U + (dx ? 8U : 0U)) % 32U;
+}
+
 __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e)
 {
     WaitWorkers(backward ? DZ_DONE : ACTIVATION_DONE, e, backward ? VCores() : GetBlockNum());
@@ -304,7 +316,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     const uint64_t sb = (backward ? DgradPlane(e, 1, a.s1b) : a.s2) + uint64_t(e) * a.hidden * (k / 32);
     Scheduler scheduler(Catlass::GemmCoord{m, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
     uint32_t sequence = 0;
-    for (uint32_t job = GetBlockIdx(); job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
+    const uint32_t first = backward ? FirstDxDw2Job(e, true) : GetBlockIdx();
+    for (uint32_t job = first; job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         if (backward && a.balanceMap) replica_.Wait(0, e, scheduler.GetBlockCoord(job).n() + 1);
         cubeGemm->Run(MakeParams(Addr(qa), Addr(qb), Addr(sa), Addr(sb),
                                  Addr(a.packedY + uint64_t(start) * a.hidden * 2), m, a.hidden, k),
@@ -318,7 +331,8 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
             AscendC::AtomicAdd(counters + 1, int32_t(1));
             continue;
         }
-        PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, GetBlockIdx(), ++sequence);
+        // AIV senders still consume the original job stream and read its retirement flag.
+        PublishFlag(backward ? DX_SEQUENCE : G2_SEQUENCE, e, first, ++sequence);
     }
 }
 
@@ -402,7 +416,7 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
             if (Rows(donor)) return true;
         }
         ++dw2DonorVisit_;
-        dw2Job_ = GetBlockIdx();
+        dw2Job_ = FirstDxDw2Job(BackwardExpert(dw2DonorVisit_), false);
         dw2Producers_ = 0;
     }
     return false;
@@ -472,7 +486,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
 __aicore__ inline void FusedTrain::ComputeDBTiles()
 {
     const uint32_t workers = GetBlockNum();
-    dw2Job_ = GetBlockIdx();
+    dw2Job_ = FirstDxDw2Job(BackwardExpert(0), false);
     uint32_t precedingTiles = 0;
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
@@ -812,14 +826,15 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         if (rows) {
             WaitDw2InputsWithDw1(e);
             const uint32_t k = (rows + 63) / 64 * 64;
-            const bool partial = visit == dw2DonorVisit_ && dw2Job_ != GetBlockIdx();
+            const uint32_t firstJob = FirstDxDw2Job(e, false);
+            const bool partial = visit == dw2DonorVisit_ && dw2Job_ != firstJob;
             const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
             if (visit >= dw2DonorVisit_ && (!partial || dw2Job_ < jobs)) {
                 const auto params = MakeDw2Params(e, k);
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW2, e, 0, a.hidden,
                                                     static_cast<uint32_t>(-1), 256, 256, k, a.ffn);
                 if (a.balanceMap) {
-                    const uint32_t first = partial ? dw2Job_ : GetBlockIdx();
+                    const uint32_t first = partial ? dw2Job_ : firstJob;
                     for (uint32_t job = first; job < jobs; job += GetBlockNum()) RunGradientJob(params, job, e, 1);
                 } else if (partial) {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER || DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD

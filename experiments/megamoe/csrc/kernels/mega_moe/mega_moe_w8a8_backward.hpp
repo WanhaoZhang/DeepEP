@@ -309,6 +309,7 @@ private:
     __aicore__ inline void RecomputeGateUp(bool waitForReplay);
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ inline uint32_t FirstDxDw2Job(uint32_t expert, bool dx) const;
     // FlexBal stores replicas in the second half. Visit that half first on
     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
     uint32_t firstBackwardExpert_ = 0;
