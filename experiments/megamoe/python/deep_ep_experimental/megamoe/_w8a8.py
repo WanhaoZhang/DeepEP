@@ -508,7 +508,7 @@ class W8A8Function(torch.autograd.Function):
             admission_stream = None
             if placement:
                 from ._rank_plan import call_signature, check_admission, rank_control
-                if (placement.uses_physical and owner.fuse_shared_and_redispatch and ctx.shared_mx
+                if (physical and ctx.shared_mx and owner.fuse_shared_and_redispatch
                         and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
                         and not ctx.recompute and ctx.shared_backward is None and shared_z is not None
                         and w1 is None and owner._w8a8_backward_plan is not None):
