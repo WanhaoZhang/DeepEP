@@ -603,6 +603,7 @@ class W8A8Function(torch.autograd.Function):
                 balance_args = (
                     placement.mapping, owner._balance_offset, owner._gradient_epoch + 1, replica[0], home_weights
                 )
+            admission_args = {"admission": admission} if admission is not None else {}
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,
@@ -623,7 +624,7 @@ class W8A8Function(torch.autograd.Function):
                 owner._udma_stages,
                 *balance_args,
                 transpose_weight_grad=ctx.legacy_weights and not physical,
-                admission=admission,
+                **admission_args,
             )
             if admission is not None:
                 # Both collectives were submitted with the same device predicate.
