@@ -397,6 +397,16 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 在同一条命令上加 `--inference` 即可测 BF16 推理前向。训练时加 `--timer` 可采集前反向，`--timer-ranks` 选择采集的全局 rank。`--output` 使用新目录；跨节点收集打点时，各节点须能读取同一共享目录。
 
+BF16 训练融合共享专家的逐 bit 回归使用 [test_shared_bitwise.py](tests/bf16/test_shared_bitwise.py)。下面的单机 EP8 示例默认使用 DS Pro shape `M4096/H7168/F3072/TopK6`、每卡 6 个路由专家和 1 个共享专家。
+
+```bash
+DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29862 \
+torchrun --standalone --nproc-per-node=8 \
+  experiments/megamoe/tests/bf16/test_shared_bitwise.py --output ./bf16-shared-check
+```
+
+`report.json` 记录各 rank 的 Y、专家计数、dX、dP、路由 dW1/dW2 和共享 dW1/dW2 的逐 bit 检查。共享权重梯度复用 NPU GroupedMatmul 参考。加 `--no-save-shared-gate-up` 可检查共享 Gate/Up 重算。
+
 ## 4. 测试与验证范围
 
 组件 [tests/](tests/) 下的公共回归覆盖 Python 接口、运行时生命周期、wheel 和跨 rank 计时统计。W4A8 与 BF16 的专项用例分别位于 [tests/w4a8/](tests/w4a8/) 和 [tests/bf16/](tests/bf16/)。以下 pytest 命令运行 CPU 回归，不启动 NPU kernel。在仓库根目录运行：
@@ -410,9 +420,9 @@ python -m pytest experiments/megamoe/tests -q
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
 | W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 推理 Timer 目前支持 W4A8 |
-| W8A8 训练 | [训练验证](tests/w8a8/run_training.py)对照 NPU 小算子的前向输出与梯度，覆盖 `mxfp8`、`none`；[Dispatch 重建](tests/w8a8/dispatch_rebuild.py)核对 X、scale 和 TopK weight 的行序及显存 | 分别报告前反向 Event 与单融合 kernel 的耗时，每轮取最慢 rank 后统计 P50；`--timer` 在性能采样后导出前反向时间线 |
+| W8A8 训练 | [训练验证](tests/w8a8/run_training.py)与 NPU 小算子逐 bit 对照前向输出和梯度，覆盖 `mxfp8`、`none` 保存模式及启用时的共享 dW1/dW2；[Dispatch 重建](tests/w8a8/dispatch_rebuild.py)核对 X、scale 和 TopK weight 的行序及显存 | 分别报告前反向 Event 与单融合 kernel 的耗时，每轮取最慢 rank 后统计 P50；`--timer` 在性能采样后导出前反向时间线 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
-| BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
+| BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2；融合共享专家使用独立的逐 bit 回归 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
 BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
 

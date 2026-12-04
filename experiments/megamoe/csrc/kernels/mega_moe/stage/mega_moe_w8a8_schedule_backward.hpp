@@ -593,6 +593,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
         // quantization needs the incoming BF16 rows from every replay producer.
         if (sub == 0) {
             if (replayPerExpert) {
+                // Prepare token-axis dY while AIV1 replays X for this expert.
+                PrepareDExpert(e);
                 for (uint32_t producer = 0; producer < workers; ++producer) {
                     WaitFlagValue(REPLAY_READY, 0, producer, visit + 1);
                 }
@@ -609,8 +611,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     ReplaySourceRows(worker, workers, e, true, visit, &combineExpert, &combineSequence, early ? &window : nullptr);
                 }
                 if (!early || window.more) publishReplay();
+            } else {
+                PrepareDExpert(e);
             }
-            PrepareDExpert(e);
         }
         // Try one ready unit between experts; the blocking tail resumes at the same cursor.
         if (OwnsDxCombine()) SendNextDx(combineExpert, combineSequence, false);
@@ -905,19 +908,12 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
         const uint64_t ownEnd = roundedEnd < groupEnd ? roundedEnd : groupEnd;
         if (ownBegin < ownEnd) {
             const uint32_t rows = (groupEnd - begin) / s.f;
-            {
-                MegaMoeTrainTimerPassiveScope activation(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, 0,
-                                                         group * groupRows, rows, UINT32_MAX, groupRows, 256, 0, 0, 0x4100);
-                MegaMoeSharedBF16::Activation<true>(s, ownBegin / 1024, 1, ownEnd);
-            }
+            MegaMoeTrainTimerPassiveScope activation(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, 0,
+                                                    group * groupRows, rows, UINT32_MAX, groupRows, 256, 0, 0, 0x4100);
             if (s.mxDy.data) {
-                MegaMoeTrainTimerPassiveScope feature(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, 0,
-                                                      group * groupRows, rows, UINT32_MAX, groupRows, 256, 0, 0, 0x4101);
-                for (uint32_t side = 0; side < 2; ++side) {
-                    const uint64_t offset = side * size + ownBegin;
-                    MegaMoeSharedBF16::QuantizeFeatures(s.dz + offset * 2,
-                        MegaMoeSharedBF16::Offset(s.mxDz, offset), 1, ownEnd - ownBegin, 0, 1);
-                }
+                MegaMoeSharedBF16::Activation<true, true>(s, 0, 1, ownEnd, ownBegin);
+            } else {
+                MegaMoeSharedBF16::Activation<true>(s, ownBegin / 1024, 1, ownEnd);
             }
         }
         SyncFunc<HardEvent::MTE3_S>();
