@@ -58,6 +58,13 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
+    if (section == DZ_DONE && a.admission && DzStripes()) {
+        // The striped dW1 path uses its own readiness lines. All remaining
+        // consumers of DZ_DONE require every AIV producer to have retired.
+        auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0));
+        AscendC::AtomicAdd(ready, int32_t(1));
+        return;
+    }
     WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
 }
 
@@ -78,6 +85,10 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
+    if (section == DZ_DONE && a.admission && DzStripes()) {
+        WaitFlagValue(section, e, 0, count);
+        return;
+    }
     for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
 }
 
