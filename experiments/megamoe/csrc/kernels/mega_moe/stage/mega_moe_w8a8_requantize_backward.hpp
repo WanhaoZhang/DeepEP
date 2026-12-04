@@ -9,13 +9,17 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     if (!workers || worker >= workers) return;
     constexpr uint32_t tileRows = 128, tileColumns = 128;
     constexpr uint32_t tileElements = tileRows * tileColumns;
-    static_assert(65536 + tileElements * sizeof(bfloat16_t) <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
+    constexpr uint32_t decodedOffset = 65536;
+    constexpr uint32_t transposeOffset = decodedOffset + tileElements * sizeof(bfloat16_t);
+    static_assert(transposeOffset + tileElements * sizeof(uint16_t) <=
+                  MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
+    const bool prefetch = gradient && a.admission;
     LocalTensor<int8_t> data{TPosition::VECIN, 0, tileElements};
     // Short per-row scale DMA occupies one 32-byte UB block per row.
     LocalTensor<int8_t> scales{TPosition::VECIN, 32768, tileRows * 32};
-    LocalTensor<bfloat16_t> bf{TPosition::VECCALC, 65536, tileElements};
-    // This aliases the dead FP8 input and scale tiles, only after BF16 cast.
-    LocalTensor<uint16_t> transposed{TPosition::VECIN, 0, tileElements};
+    LocalTensor<bfloat16_t> bf{TPosition::VECCALC, decodedOffset, tileElements};
+    // The overlapped path keeps the transpose disjoint from the FP8 input.
+    LocalTensor<uint16_t> transposed{TPosition::VECCALC, prefetch ? transposeOffset : 0U, tileElements};
     for (uint32_t e = 0; e < a.experts; ++e) {
         if (expert != 0xffffffffU && expert != e) continue;
         const uint32_t rows = Rows(e), pad = (rows + 63) / 64 * 64, before = PadBegin(e);
@@ -25,13 +29,13 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         const uint64_t gradientScale = gradient ? DqScale(e) : 0;
         const uint32_t bands = (width + 127) / 128;
         const uint32_t firstRow = gradient ? 0 : Begin(e);
-        for (uint32_t task = worker; task < bands * ((pad + tileRows - 1) / tileRows); task += workers) {
+        const uint32_t tasks = bands * ((pad + tileRows - 1) / tileRows);
+        const auto load = [&](uint32_t task) __aicore__ {
             const uint32_t feature = (task % bands) * 128, token = (task / bands) * tileRows;
             const uint32_t depth = pad - token < tileRows ? pad - token : tileRows;
             const uint32_t columns = width - feature < 128 ? width - feature : 128;
             const uint32_t valid = rows - token < depth ? rows - token : depth;
             // Padding is a real zero operand, never a read across experts.
-            SyncFunc<HardEvent::MTE3_V>();
             if (valid < depth || columns < 128) {
                 Duplicate(data.ReinterpretCast<uint8_t>(), uint8_t(0), tileElements);
                 Duplicate(scales.ReinterpretCast<uint8_t>(), uint8_t(127), tileRows * 32);
@@ -49,9 +53,21 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
             DataCopyPad(scales, gs, DataCopyExtParams{uint16_t(valid), columns / 32, (width - columns) / 32, 0, 0},
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
-            SyncFunc<HardEvent::MTE2_V>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
+        };
+        if (prefetch && worker < tasks) load(worker);
+        for (uint32_t task = worker; task < tasks; task += workers) {
+            const uint32_t feature = (task % bands) * 128, token = (task / bands) * tileRows;
+            const uint32_t depth = pad - token < tileRows ? pad - token : tileRows;
+            const uint32_t columns = width - feature < 128 ? width - feature : 128;
+            SyncFunc<HardEvent::MTE3_V>();
+            if (!prefetch) load(task);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
             MegaMoeTrainW8A8Vec::DecodeMxFp8Rows(data, scales, bf, depth, 128);
             PipeBarrier<PIPE_V>();
+            // Decode retires all FP8 and scale reads. The next MTE2 load can
+            // run alongside the transpose and token quantization of this tile.
+            if (prefetch && task + workers < tasks) load(task + workers);
             uint64_t dstList[16], srcList[16];
             const uint64_t srcBase = reinterpret_cast<uint64_t>(bf.GetPhyAddr());
             const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
