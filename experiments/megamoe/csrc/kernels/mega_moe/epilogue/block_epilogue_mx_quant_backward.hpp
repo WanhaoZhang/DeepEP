@@ -11,7 +11,7 @@
 #include "common/mega_moe_w8a8_saved_layout.hpp"
 
 namespace MegaMoeTrainW8A8Vec {
-template <class Layout_>
+template <class Layout_, bool Paired = true>
 class TrainMxQuantWithLayout {
     using Layout = Layout_;
     using DataTypeOut = fp8_e4m3fn_t;
@@ -43,6 +43,7 @@ public:
                                 GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, float limit, uint16_t rows,
                                 uint16_t columns, uint32_t width, uint64_t offset)
     {
+        static_assert(Paired, "Save needs separate Gate, Up and clip mask storage");
         // Host requires F%32==0; the 256-column tile therefore has whole groups.
         // Both BF16 inputs remain intact until the caller computes SwiGLU.
         const bool saveMasks = gateHighGm != nullptr;

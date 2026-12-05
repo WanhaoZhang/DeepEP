@@ -251,6 +251,10 @@ private:
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
                                            uint32_t expert = 0xffffffffU, bool gradient = false);
+    template <uint32_t TileRows, uint32_t TileColumns>
+    __aicore__ inline void RequantizeTokenTiles(uint64_t input, uint64_t inputScale, uint64_t output,
+                                                uint64_t outputScale, uint32_t width, uint32_t worker,
+                                                uint32_t workers, uint32_t expert, bool gradient);
     __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);

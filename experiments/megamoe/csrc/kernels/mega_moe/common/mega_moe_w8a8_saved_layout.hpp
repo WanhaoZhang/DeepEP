@@ -8,13 +8,14 @@ constexpr uint32_t BACKWARD_DP_PARTIAL_TILE_N = 256U;
 constexpr uint32_t SWIGLU_N_HALF = 2U;
 constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;
 constexpr uint32_t kBf16Bytes = 2;
-template <uint32_t RawRows, uint32_t ChunkRows = RawRows>
+template <uint32_t RawRows, uint32_t ChunkRows = RawRows, uint32_t ChunkColumns = 256>
 struct SavedGateUpQuantUbLayoutFor {
     static constexpr uint32_t kRows = ChunkRows;
-    static constexpr uint32_t kColumns = 256;
+    static constexpr uint32_t kColumns = ChunkColumns;
     static constexpr uint32_t kElements = kRows * kColumns;
     static constexpr uint32_t kGroups = kElements / 32;
-    static constexpr uint32_t gateData = 2 * RawRows * kColumns * kBf16Bytes;
+    // Both source planes reserve the original 256-feature pitch.
+    static constexpr uint32_t gateData = 2 * RawRows * 256 * kBf16Bytes;
     static constexpr uint32_t upData = gateData + kElements;
     static constexpr uint32_t compactScale = upData + kElements;
     static constexpr uint32_t gateScale = compactScale + kGroups * 2;
@@ -30,6 +31,24 @@ struct SavedGateUpQuantUbLayoutFor {
 };
 
 using SavedGateUpQuantUbLayout = SavedGateUpQuantUbLayoutFor<128>;
+
+template <uint32_t Rows, uint32_t Columns, uint32_t ScratchOffset>
+struct SinglePlaneQuantUbLayout {
+    static constexpr uint32_t kRows = Rows, kColumns = Columns;
+    static constexpr uint32_t kElements = kRows * kColumns;
+    static constexpr uint32_t kGroups = kElements / 32;
+    static constexpr uint32_t gateData = ScratchOffset;
+    static constexpr uint32_t gateScale = gateData + kElements;
+    static constexpr uint32_t compactScale = gateScale + kRows * 32;
+    static constexpr uint32_t maxExp = compactScale + kGroups * 2;
+    static constexpr uint32_t halfScale = maxExp + kGroups * 2;
+    static constexpr uint32_t totalBytes = halfScale + kGroups * 2;
+    // The single-plane quantizer cannot call Save, so these paired views
+    // reserve no additional storage.
+    static constexpr uint32_t upData = gateData, upScale = gateScale;
+    static constexpr uint32_t maskPlaneBytes = kRows * 32;
+    static constexpr uint32_t gateHigh = gateScale, upLow = gateScale, upHigh = gateScale;
+};
 
 // Hp occupies the third 64 KiB UB tile. The fused gradient path also keeps
 // dUp in the second tile, so it transposes Hp above all three work tiles.
