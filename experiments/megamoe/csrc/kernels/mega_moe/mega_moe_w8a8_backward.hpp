@@ -278,7 +278,7 @@ private:
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
-    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
+    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t ubShift);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);
