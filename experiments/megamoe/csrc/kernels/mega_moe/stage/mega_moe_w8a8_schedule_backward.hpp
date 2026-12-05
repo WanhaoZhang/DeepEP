@@ -555,6 +555,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                                         bool replayPerExpert)
 {
     const bool prepareDyOnReplayLane = !UsesWholeDxRows() && !UsesBackwardUdma();
+    const bool retireEmptyWithoutWait = replayPerExpert && prepareDyOnReplayLane && a.balanceMap && a.admission &&
+                                        a.shared.mxDy.data && !a.dispatchBf16;
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -564,6 +566,23 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
+        if (retireEmptyWithoutWait && m == 0) {
+            {
+                MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, 1,
+                                                     UINT32_MAX, 0, 0, 0, 0, 0x2065);
+                // An empty slot has no replay or gradient payload. Still
+                // advance this lane's flags, including the terminal dP fence.
+                PublishFlag(DZ_DONE, e, VCore(), 1);
+                if (sub == 0) {
+                    PublishFlag(WGRAD_READY, e, worker, 1);
+                } else {
+                    PublishFlag(REPLAY_READY, 0, worker, visit + 1);
+                    PublishFlag(D_WGRAD_READY, e, worker, 1);
+                }
+            }
+            if (OwnsDxCombine()) SendNextDx(combineExpert, combineSequence, false);
+            continue;
+        }
         uint32_t sequence = 0;
         ReplayWindow window;
 #ifdef DEEPEP_MEGAMOE_UDMA
