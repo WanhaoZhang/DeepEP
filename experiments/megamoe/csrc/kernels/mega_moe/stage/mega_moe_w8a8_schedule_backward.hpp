@@ -908,7 +908,8 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
 __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     // dX has already waited for every producer's dZ. Drain the remaining
-    // disjoint output tiles in expert order, waiting once for X and once for FIX.
+    // disjoint output tiles in expert order. Local-only dW1 stores are retired
+    // together before DW_DONE, while externally consumed tiles still publish.
     for (; dw1Expert_ < a.experts; ++dw1Expert_, SelectDw1Expert(), dw1Job_ = FirstDw1Job()) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
@@ -919,10 +920,9 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
         if (a.balanceMap && a.admission && !priorityDw1_ && dw1Expert_ < a.experts / 2) {
-            // Local tiles need only the FIX retirement at the end of the expert.
-            // Keep the same tile order while reusing the GEMM views for the range.
-            cubeGemm->Run(params, dw1Job_, UINT32_MAX, 0, scheduler.GetCoreLoops());
-        } else
+            cubeGemm->Run(params, dw1Job_, UINT32_MAX, 0, scheduler.GetCoreLoops(), false, true);
+            continue;
+        }
 #if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
         if (!a.balanceMap && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 && a.ffn == 2560 && a.experts == 8) {
             cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad);
@@ -933,6 +933,10 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             for (; dw1Job_ < scheduler.GetCoreLoops(); dw1Job_ += GetBlockNum())
                 RunGradientJob(params, dw1Job_, dw1Expert_, 0);
         }
+        SetFlag<HardEvent::FIX_S>(7);
+        WaitFlag<HardEvent::FIX_S>(7);
+    }
+    if (a.balanceMap && a.admission) {
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
     }

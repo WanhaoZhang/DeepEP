@@ -90,7 +90,7 @@ class FullKGemm {
     Catlass::Gemm::Block::MegaMoeResource scratch_;
     using ActiveMmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<
         TunedMxPolicy, L1, L0, Data, Data, Output, void, Copy,
-        Catlass::Gemm::Tile::TileMmadTla<Arch, Data, typename Copy::LayoutTagL1A>, true, 2>;
+        Catlass::Gemm::Tile::TileMmadTla<Arch, Data, typename Copy::LayoutTagL1A>, true, 2, true>;
     ActiveMmad mm;
 #else
     Mmad mm;
@@ -108,7 +108,7 @@ public:
     template <bool TransposeWeightGrad = false>
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0, uint32_t lastJob = 0xffffffffU,
-                               bool weightOrder = false)
+                               bool weightOrder = false, bool prefetchLocalDw1 = false)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -166,6 +166,20 @@ public:
             auto cv =
                 tla::GetTile(c, tla::MakeCoord(coord.m() * 256, coord.n() * 256), tla::MakeShape(shape.m(), shape.n()));
             mm(av, bv, cv, shape, avs, bvs);
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+            const uint32_t nextJob = job + AscendC::GetBlockNum();
+            // The local dW1 range owns disjoint outputs and all of its inputs
+            // are ready. Prime only the next B panel in this same range.
+            if (prefetchLocalDw1 && nextJob < end) {
+                const auto next = scheduler.GetBlockCoord(nextJob);
+                const auto nextShape = scheduler.GetActualBlockShape(next);
+                auto nextB = tla::GetTile(b, tla::MakeCoord(0U, next.n() * 256),
+                                          tla::MakeShape(nextShape.k(), nextShape.n()));
+                auto nextScaleB = tla::GetTile(bs, tla::MakeCoord(0U, next.n() * 256),
+                                               tla::MakeShape(nextShape.k() / 32, nextShape.n()));
+                mm.PrefetchWeight(nextB, nextScaleB, nextShape.n(), nextShape.k());
+            }
+#endif
         }
         // Tile readiness is published by the scheduler after a FIX->S
         // completion fence. Do not drain every pipe between paired Gate/Up
@@ -195,7 +209,7 @@ public:
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
-                              uint32_t = 0xffffffffU) {}
+                              uint32_t = 0xffffffffU, bool = false, bool = false) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, uint32_t = 0xffffffffU) {}
     __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool) {}
