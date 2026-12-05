@@ -236,7 +236,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad, c10::optional<torch::Tensor> admission)
+    const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad, c10::optional<torch::Tensor> admission,
+    bool route_weights_from_maps)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -259,7 +260,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     constexpr auto fp8 = c10::ScalarType::Float8_e4m3fn;
     constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
     check(dy, {n, h}, torch::kBFloat16, "dY");
-    check(packed_p, {r}, p_type, "packed route weights");
+    check(packed_p, {route_weights_from_maps ? 0 : r}, p_type, "packed route weights");
     TORCH_CHECK(token_pair.empty() || token_pair.size() == 2, "W8A8 token-axis X needs data and scales");
     TORCH_CHECK(!source_replay || (raw && token_pair.empty()), "Native redispatch requires source BF16 X");
     if (!token_pair.empty()) {
@@ -284,6 +285,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     const auto mapStride = maps.size(1);
     TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
+    TORCH_CHECK(!route_weights_from_maps ||
+                    (balance_map && source_replay && !dispatch_bf16 && !udma_stages && !recompute &&
+                     !shared.empty() && mapStride == MegaMoeImpl::META_INFO_SIZE),
+                "Reading route weights from metadata requires saved fused FlexBal MTE backward");
     check(maps, {r, mapStride}, torch::kInt32, "route metadata");
     check(offsets, {e + 1}, torch::kInt32, "expert offsets");
 
@@ -388,7 +393,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.udmaStages = udma_stages;
     a.dispatchBf16 = dispatch_bf16;
     a.x = inputAddress(dy);
-    a.packedP = inputAddress(packed_p);
+    a.packedP = route_weights_from_maps ? scratch({r}, p_type) : inputAddress(packed_p);
+    a.routeWeightsFromMaps = route_weights_from_maps;
     if (raw) {
         if (source_replay) a.replaySourceX = inputAddress(dispatch);
         if (dispatch_bf16) {

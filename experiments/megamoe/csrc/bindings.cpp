@@ -131,7 +131,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
              py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("transpose_weight_grad") = false,
-             py::arg("admission") = c10::nullopt)
+             py::arg("admission") = c10::nullopt, py::arg("route_weights_from_maps") = false)
         .def("finish_admission", &W8A8BackwardPlan::finish_admission, py::arg("accepted"));
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

@@ -532,7 +532,10 @@ class W8A8Function(torch.autograd.Function):
                         rebuilt, owner, rows, padded_rows, ctx.p_dtype, ctx.recompute
                     )
                 else:
-                    p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
+                    if admission_stream is not None:
+                        p = dy.new_empty((0,), dtype=ctx.p_dtype)
+                    else:
+                        p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
                     if dispatch is None:
                         dispatch = token
                     elif not ctx.source_replay:
@@ -595,7 +598,7 @@ class W8A8Function(torch.autograd.Function):
                 balance_args = (
                     placement.mapping, owner._balance_offset, owner._gradient_epoch + 1, replica[0], home_weights
                 )
-            admission_args = {"admission": admission} if admission is not None else {}
+            admission_args = {"admission": admission, "route_weights_from_maps": True} if admission is not None else {}
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,

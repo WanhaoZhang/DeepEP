@@ -209,6 +209,7 @@ private:
     __aicore__ inline void SourceFenceForSharedReplay();
     __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData = false);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
+    __aicore__ inline void StoreRouteProbabilities(LocalTensor<int32_t> maps, uint32_t first, uint32_t rows);
     __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);

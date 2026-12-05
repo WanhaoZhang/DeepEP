@@ -2,6 +2,8 @@
 // Per-token transport, with independent data/scale addresses and two UB slots.
 #pragma once
 
+constexpr uint32_t kDispatchMapElements = 768U;
+
 __aicore__ inline uint32_t FusedTrain::SourceRow(uint32_t e, uint32_t source) const
 {
     uint32_t lo = 0, hi = Rows(e);
@@ -16,6 +18,45 @@ __aicore__ inline uint32_t FusedTrain::SourceRow(uint32_t e, uint32_t source) co
     return lo;
 }
 
+__aicore__ inline void FusedTrain::StoreRouteProbabilities(LocalTensor<int32_t> maps, uint32_t first, uint32_t rows)
+{
+    constexpr uint32_t fields = MegaMoeImpl::META_INFO_SIZE;
+    constexpr uint32_t capacity = kDispatchMapElements / fields;
+    constexpr uint32_t offsetStorage = capacity * sizeof(int32_t);
+    constexpr uint32_t valueStorage = capacity * sizeof(float);
+    // The MXFP8 path only uses the first 32 KiB and the map at [64,67) KiB.
+    constexpr uint32_t base = 68U * 1024U;
+    LocalTensor<int32_t> indices{TPosition::VECCALC, base, capacity};
+    LocalTensor<float> values{TPosition::VECCALC, base + offsetStorage, capacity};
+    LocalTensor<bfloat16_t> narrow{TPosition::VECOUT, base + offsetStorage + valueStorage, capacity};
+    CreateVecIndex(indices, int32_t(0), capacity);
+    PipeBarrier<PIPE_V>();
+    Muls(indices, indices, static_cast<int32_t>(fields * sizeof(float)), capacity);
+    PipeBarrier<PIPE_V>();
+    Adds(indices, indices, static_cast<int32_t>(MegaMoeImpl::WEIGHT_INDEX * sizeof(float)), capacity);
+    PipeBarrier<PIPE_V>();
+    SyncFunc<HardEvent::MTE2_V>();
+    const auto source = maps.ReinterpretCast<float>();
+    Gather(values, source, indices.ReinterpretCast<uint32_t>(), 0U, rows);
+    if (a.topkWeightType) {
+        GlobalTensor<float> output;
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.packedP));
+        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        SyncFunc<HardEvent::V_MTE3>();
+        DataCopyPad(output[first], values, DataCopyExtParams{1, rows * 4U, 0, 0, 0});
+    } else {
+        GlobalTensor<bfloat16_t> output;
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.packedP));
+        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        PipeBarrier<PIPE_V>();
+        Cast(narrow, values, RoundMode::CAST_RINT, rows);
+        SyncFunc<HardEvent::V_MTE3>();
+        DataCopyPad(output[first], narrow, DataCopyExtParams{1, rows * 2U, 0, 0, 0});
+    }
+    // DispatchDy retires the following data and scale DMA before the caller
+    // publishes the row. Both dHp and its SwiGLU consumer see the same route.
+}
+
 __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote)
 {
     const uint32_t begin = Begin(e);
@@ -23,13 +64,13 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint64_t q = DqData(e);
     const uint64_t s = DqScale(e);
     // The row map occupies [64,67) KiB between the primary input and the MXFP8 prefetch slot.
-    LocalTensor<int32_t> maps{TPosition::VECIN, 65536, 768};
+    LocalTensor<int32_t> maps{TPosition::VECIN, 65536, kDispatchMapElements};
     GlobalTensor<int32_t> mg;
     mg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     mg.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     uint32_t lastSource = 0xffffffffU;
     uint64_t remoteBase = 0;
-    const uint32_t mapBatch = 768 / a.mapStride;
+    const uint32_t mapBatch = kDispatchMapElements / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
         SyncFunc<HardEvent::S_MTE2>();
@@ -39,6 +80,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
         SyncFunc<HardEvent::MTE2_S>();
         if (!a.dispatchBf16) {
             const uint64_t offset = uint64_t(first + mapBegin) * a.hidden;
+            if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
             // One completion per peer covers the matching data and scale before dHp sees ready.
             FetchRows<false>(maps, count, peer.xq, q + offset, a.hidden);
             FetchRows(maps, count, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
