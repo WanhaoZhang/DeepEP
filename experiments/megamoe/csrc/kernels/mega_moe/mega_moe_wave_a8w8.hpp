@@ -1357,12 +1357,28 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                     reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
                     reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f);
                 const uint32_t nTiles = CeilDiv(s.h, 256U);
-                const uint32_t total = CeilDiv(s.m, 256U) * nTiles;
-                for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
-                    const uint32_t group = job / nTiles;
-                    gemm.Run(down, job, group, job % nTiles);
+                const uint32_t groups = CeilDiv(s.m, 256U);
+                const uint32_t workers = GetBlockNum();
+                const uint32_t workersPerGroup = groups && workers % groups == 0 ? workers / groups : 0;
+                if (workersPerGroup && nTiles && nTiles % workersPerGroup == 0) {
+                    const uint32_t group = GetBlockIdx() / workersPerGroup;
+                    const uint32_t columns = nTiles / workersPerGroup;
+                    const uint32_t first = (GetBlockIdx() % workersPerGroup) * columns;
+                    for (uint32_t column = first; column < first + columns; ++column) {
+                        gemm.Run(down, group * nTiles + column, group, column);
+                    }
+                    // Unpermute still expects all N tiles for this row group.
+                    // Retire this worker's stores before adding their count.
                     SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-                    AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE, 1);
+                    AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE,
+                                      static_cast<int32_t>(columns));
+                } else {
+                    for (uint32_t job = GetBlockIdx(); job < groups * nTiles; job += workers) {
+                        const uint32_t group = job / nTiles;
+                        gemm.Run(down, job, group, job % nTiles);
+                        SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+                        AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + group * INT_CACHELINE, 1);
+                    }
                 }
             } else {
                 MegaMoeSharedBF16::Matmul<MegaMoeSharedBF16::Row, MegaMoeSharedBF16::Col, false, true>(
