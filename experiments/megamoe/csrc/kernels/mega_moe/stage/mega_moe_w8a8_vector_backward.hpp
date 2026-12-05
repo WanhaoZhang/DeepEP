@@ -59,19 +59,26 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     const uint32_t f = a.ffn;
     const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, VCores());
 
-    // Up to eight rows of dHp occupy [0,4096). The current batch of FP32
-    // products fits before the Gate tile at 64 KiB. Restore the original column
-    // order before reduction for both cached and recomputed products.
+    // The recompute path needs the Gate tile at 64 KiB. Cached FP32 products
+    // can use that space and leave 32 KiB for grouped reduction before the
+    // return maps at 128 KiB. Both paths preserve the column reduction order.
     constexpr uint32_t kProductsOffset = 4096;
-    constexpr uint32_t kReductionScratchOffset = 65536;
-    constexpr uint32_t kProductsBytes = kReductionScratchOffset - kProductsOffset;
-    const uint32_t maxRows = kProductsBytes / (f * sizeof(float));
-    const uint32_t batch = maxRows < 8 ? maxRows : 8;
-    LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
-    LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+    constexpr uint32_t kGateOffset = 65536;
+    constexpr uint32_t kCachedReductionOffset = 96U * 1024U;
+    constexpr uint32_t kMaxBatchRows = 8;
+    const bool compressed = a.saveMode == kSaveMxFp8;
+    const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * sizeof(float);
+    const bool cachedProductsFit = compressed && f % 256U == 0 &&
+                                   fullBatchBytes > kGateOffset - kProductsOffset &&
+                                   fullBatchBytes <= kCachedReductionOffset - kProductsOffset;
+    const uint32_t reductionScratchOffset = cachedProductsFit ? kCachedReductionOffset : kGateOffset;
+    const uint32_t productsBytes = reductionScratchOffset - kProductsOffset;
+    const uint32_t maxRows = productsBytes / (f * sizeof(float));
+    const uint32_t batch = maxRows < kMaxBatchRows ? maxRows : kMaxBatchRows;
+    LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / sizeof(float)};
+    LocalTensor<float> sums{TPosition::VECCALC, 134144, kMaxBatchRows};
     BwdSwi swi;
     BwdSwi::Arguments args;
-    const bool compressed = a.saveMode == kSaveMxFp8;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
     args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
     args.gateScaleGmAddr = Addr(a.sqg);
@@ -134,7 +141,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
                 sums, products, products.ReinterpretCast<uint8_t>(), shape, false);
         } else {
             for (uint32_t i = 0; i < take; ++i) {
-                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(products[i * f], f, plan, kReductionScratchOffset);
+                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(products[i * f], f, plan, reductionScratchOffset);
                 SyncFunc<HardEvent::V_S>();
                 sums.SetValue(i, sum.GetValue(0));
                 SyncFunc<HardEvent::S_V>();
