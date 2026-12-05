@@ -66,16 +66,17 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     constexpr uint32_t kGateOffset = 65536;
     constexpr uint32_t kCachedReductionOffset = 96U * 1024U;
     constexpr uint32_t kMaxBatchRows = 8;
+    constexpr uint32_t kFloatBytes = sizeof(float);
     const bool compressed = a.saveMode == kSaveMxFp8;
-    const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * sizeof(float);
+    const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
     const bool cachedProductsFit = compressed && f % 256U == 0 &&
                                    fullBatchBytes > kGateOffset - kProductsOffset &&
                                    fullBatchBytes <= kCachedReductionOffset - kProductsOffset;
     const uint32_t reductionScratchOffset = cachedProductsFit ? kCachedReductionOffset : kGateOffset;
     const uint32_t productsBytes = reductionScratchOffset - kProductsOffset;
-    const uint32_t maxRows = productsBytes / (f * sizeof(float));
+    const uint32_t maxRows = productsBytes / (f * kFloatBytes);
     const uint32_t batch = maxRows < kMaxBatchRows ? maxRows : kMaxBatchRows;
-    LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / sizeof(float)};
+    LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, 134144, kMaxBatchRows};
     BwdSwi swi;
     BwdSwi::Arguments args;
