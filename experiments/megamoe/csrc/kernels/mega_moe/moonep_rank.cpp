@@ -1430,22 +1430,33 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         int status = 0;
+        int64_t received = 0;
+        const int32_t slot_base = d * (2 * epn);
+        // Selection moved each replica's count into the trailing UB slots.
+        // The leading row can now be consumed in place as the expert-to-slot table.
+        for (int e = 0; e < E; ++e) {
+            const int32_t assigned = group_counts_ub.GetValue(e);
+            const bool local_expert = e >= local_expert_begin && e < local_expert_end;
+            received += assigned;
+            if (!local_expert && assigned > 0) status = -1;
+            group_counts_ub.SetValue(e, local_expert ? slot_base + e - local_expert_begin : -1);
+        }
         for (int j = 0; j < epn; ++j) {
             const int copy = selected_experts_ub.GetValue(j);
-            WriteGmByPassDCache(mapping + d * (2 * epn) + j, d * epn + j);
-            WriteGmByPassDCache(mapping + d * (2 * epn) + epn + j, copy);
-            if (copy >= 0) status = 1;
+            WriteGmByPassDCache(mapping + slot_base + j, local_expert_begin + j);
+            WriteGmByPassDCache(mapping + slot_base + epn + j, copy);
+            if (copy >= 0) {
+                if (status == 0) status = 1;
+                received += group_counts_ub.GetValue(E + j);
+                group_counts_ub.SetValue(copy, slot_base + epn + j);
+            }
         }
-        int64_t received = 0;
-        for (int e = 0; e < E; ++e) {
-            int slot = e / epn == d ? e % epn : -1;
-            for (int j = 0; j < epn; ++j)
-                if (selected_experts_ub.GetValue(j) == e) slot = epn + j;
-            const int32_t assigned = ReadGmByPassDCache(base + ws.alloc + d * E + e);
-            if (slot < 0 && assigned > 0) status = -1;
-            received += assigned;
-            WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
-        }
+        // Each destination owns a complete 32-byte-aligned row of this table.
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        StoreContiguousGmThroughUb(expert_offsets_gm, group_counts_ub, d * E, E);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         if (fixed_owner && received > capacity) status = -2;
         WriteGmByPassDCache(base + ws.receiveCounts + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d,
                             static_cast<int32_t>(received));
