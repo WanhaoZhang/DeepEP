@@ -738,6 +738,9 @@ __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* id
 
 // The admission epoch also signals that its signature and flags are readable.
 // Two slots retain the preceding packet until all ranks enter the next round.
+// Standalone control has one AIV. The planner still shares the resulting
+// verdict with every lane before it starts routing.
+template <bool Standalone = false>
 __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, int rank,
                                         uint64_t signature, GM_ADDR routeFlags, int32_t localError)
 {
@@ -750,8 +753,9 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
     auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peerContext);
     auto* local = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[rank] + offset + kAdmissionOffset);
     auto* failureAddress = reinterpret_cast<__gm__ int32_t*>(local + failureWord);
+    int32_t failure = 0;
     const int lane = get_block_idx() * get_subblockdim() + get_subblockid();
-    if (lane == 0) {
+    if (Standalone || lane == 0) {
         const uint32_t epoch = ReadGmByPassDCache(local + nextEpochWord) + 1U;
         const uint32_t slot = (epoch & 1U) * packetWords;
         auto* row = local + slot;
@@ -764,7 +768,6 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
         DataSyncBarrier<MemDsbT::ALL>();
 
         uint32_t lo = 0, hi = 0;
-        int32_t failure = 0;
         for (int peer = 0; peer < world; ++peer) {
             auto* packet = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[peer] + offset + kAdmissionOffset) +
                            slot;
@@ -783,12 +786,15 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
         // A rank can publish epoch+2 only after all peers have published epoch+1,
         // which requires every peer to have finished reading this slot.
         WriteGmByPassDCache(local + nextEpochWord, epoch);
-        WriteGmByPassDCache(failureAddress, failure);
+        if constexpr (!Standalone) WriteGmByPassDCache(failureAddress, failure);
         DataSyncBarrier<MemDsbT::ALL>();
     }
-    PipeBarrier<PIPE_ALL>();
-    SyncAll<true>();
-    return ReadGmByPassDCache(failureAddress);
+    if constexpr (!Standalone) {
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        failure = ReadGmByPassDCache(failureAddress);
+    }
+    return failure;
 }
 
 } // namespace
@@ -799,21 +805,17 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_ran
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
-    const auto failure = RankAdmission(peers, offset, rank, signature, nullptr, error);
-    if (get_block_idx() == 0 && get_subblockid() == 0) {
-        auto* status = reinterpret_cast<__gm__ int32_t*>(result);
-        // Reuse the forward publisher's device status layout. RankAdmission has
-        // already collected a single EP-wide failure in the first word.
-        WriteGmByPassDCache(status, failure);
-        for (uint32_t i = 1; i < MegaMoeBalance::kMaxWorld; ++i) WriteGmByPassDCache(status + i, int32_t{0});
-    }
+    const auto failure = RankAdmission<true>(peers, offset, rank, signature, nullptr, error);
+    auto* status = reinterpret_cast<__gm__ int32_t*>(result);
+    WriteGmByPassDCache(status, failure);
+    for (uint32_t i = 1; i < MegaMoeBalance::kMaxWorld; ++i) WriteGmByPassDCache(status + i, int32_t{0});
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_t blocks, void* stream,
-    uint8_t* peers, uint8_t* result, int rank, uint64_t offset, uint64_t signature, int error)
+extern "C" __attribute__((visibility("default"))) void moonep_control_do(void* stream, uint8_t* peers, uint8_t* result, int rank, uint64_t offset,
+    uint64_t signature, int error)
 {
-    mega_moe_rank_control<<<blocks, 216 * 1024, stream>>>(peers, result, rank, offset, signature, error);
+    mega_moe_rank_control<<<1, 216 * 1024, stream>>>(peers, result, rank, offset, signature, error);
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(

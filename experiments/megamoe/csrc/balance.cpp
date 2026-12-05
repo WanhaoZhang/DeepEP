@@ -23,7 +23,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t routes, int32_t home,
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner);
-extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
+extern "C" void moonep_control_do(void*, uint8_t*, uint8_t*, int, uint64_t, uint64_t, int);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -171,7 +171,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error, bool def
     TORCH_CHECK(rank_enabled_, "rank planner is not initialized");
     const auto stream = c10_npu::getCurrentNPUStream();
     auto result = deferred ? torch::empty_like(admission_result_) : admission_result_;
-    moonep_control_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_), Ptr(result),
+    moonep_control_do(stream.stream(), Ptr(context_), Ptr(result),
                       config_.rank, config_.baseOffset + layout_.totalBytes, signature, error);
     Record(result);
     Record(context_);
