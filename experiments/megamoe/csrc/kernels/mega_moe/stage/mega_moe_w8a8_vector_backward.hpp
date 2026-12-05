@@ -65,6 +65,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     constexpr uint32_t kProductsOffset = 4096;
     constexpr uint32_t kGateOffset = 65536;
     constexpr uint32_t kCachedReductionOffset = 96U * 1024U;
+    constexpr uint32_t kPipelineSendShift = 64U * 1024U;
     constexpr uint32_t kMaxBatchRows = 8;
     constexpr uint32_t kFloatBytes = sizeof(float);
     const bool compressed = a.saveMode == kSaveMxFp8;
@@ -77,7 +78,12 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     const uint32_t maxRows = productsBytes / (f * kFloatBytes);
     const uint32_t batch = maxRows < kMaxBatchRows ? maxRows : kMaxBatchRows;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
-    LocalTensor<float> sums{TPosition::VECCALC, 134144, kMaxBatchRows};
+    // Whole-row ReduceSum uses each input bank as scratch. The grouped
+    // reduction instead needs its original scratch layout at 96 KiB.
+    const bool pipeline = cachedProductsFit && plan.width == f && a.balanceMap && a.admission && !UsesBackwardUdma();
+    const uint32_t sendShift = pipeline ? kPipelineSendShift : 0;
+    LocalTensor<float> alternate{TPosition::VECCALC, kCachedReductionOffset, productsBytes / kFloatBytes};
+    LocalTensor<float> sums{TPosition::VECCALC, 134144 + sendShift, kMaxBatchRows};
     BwdSwi swi;
     BwdSwi::Arguments args;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
@@ -93,25 +99,40 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
     swi.SetDpInput(Addr(a.db));
 
-    for (uint32_t row = worker * batch; row < rows; row += workers * batch) {
+    const auto loadCached = [&](LocalTensor<float> destination, uint32_t row, uint32_t take) __aicore__ {
+        constexpr uint32_t kHalfTile = 128;
+        GlobalTensor<float> lo, hi;
+        lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
+        hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
+        lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const uint64_t off = uint64_t(row) * f / 2U;
+        const uint16_t blocks = static_cast<uint16_t>(take * (f / 256U));
+        // Interleave the GM half-tiles in UB without changing ReduceSum's column order.
+        const DataCopyExtParams copy{blocks, kHalfTile * sizeof(float), 0,
+                                     kHalfTile * sizeof(float) / 32U, 0};
+        const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+        SyncFunc<HardEvent::V_MTE2>();
+        DataCopyPad(destination, lo[off], copy, pad);
+        DataCopyPad(destination[kHalfTile], hi[off], copy, pad);
+    };
+    const uint32_t first = worker * batch, stride = workers * batch;
+    if (pipeline && first < rows) {
+        loadCached(products, first, rows - first < batch ? rows - first : batch);
+    }
+    bool second = false;
+    for (uint32_t row = first; row < rows; row += stride) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
-        if (compressed && f % 256U == 0) {
-            constexpr uint32_t kHalfTile = 128;
-            GlobalTensor<float> lo, hi;
-            lo.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.db));
-            hi.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.hp));
-            lo.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            hi.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            const uint64_t off = uint64_t(row) * f / 2U;
-            const uint16_t blocks = static_cast<uint16_t>(take * (f / 256U));
-            // Each GM plane is contiguous. Interleave its half-tiles in UB
-            // without changing the feature order seen by ReduceSum.
-            const DataCopyExtParams copy{blocks, kHalfTile * sizeof(float), 0,
-                                         kHalfTile * sizeof(float) / 32U, 0};
-            const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
-            SyncFunc<HardEvent::V_MTE2>();
-            DataCopyPad(products, lo[off], copy, pad);
-            DataCopyPad(products[kHalfTile], hi[off], copy, pad);
+        auto current = second ? alternate : products;
+        if (pipeline) {
+            SyncFunc<HardEvent::MTE2_V>();
+            const uint32_t next = row + stride;
+            if (next < rows) {
+                loadCached(second ? products : alternate, next, rows - next < batch ? rows - next : batch);
+            }
+            second = !second;
+        } else if (compressed && f % 256U == 0) {
+            loadCached(products, row, take);
             SyncFunc<HardEvent::MTE2_V>();
         } else {
             for (uint32_t col = 0; col < f; col += 256) {
@@ -139,7 +160,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
-                sums, products, products.ReinterpretCast<uint8_t>(), shape, false);
+                sums, current, current.ReinterpretCast<uint8_t>(), shape, false);
         } else {
             for (uint32_t i = 0; i < take; ++i) {
                 auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(products[i * f], f, plan, reductionScratchOffset);
@@ -149,7 +170,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
             }
         }
         SyncFunc<HardEvent::V_S>();
-        SendDpRows(row, take, sums);
+        SendDpRows(row, take, sums, sendShift);
     }
 }
 

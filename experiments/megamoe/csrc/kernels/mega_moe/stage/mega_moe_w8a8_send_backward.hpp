@@ -134,11 +134,12 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     SyncFunc<HardEvent::MTE3_S>();
 }
 
-__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums)
+__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums,
+                                            uint32_t ubShift)
 {
-    LocalTensor<int32_t> maps{TPosition::VECIN, 131072, 8 * 8};
-    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168, 32};
-    LocalTensor<uint16_t> padded{TPosition::VECOUT, 135680, 128};
+    LocalTensor<int32_t> maps{TPosition::VECIN, 131072 + ubShift, 8 * 8};
+    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168 + ubShift, 32};
+    LocalTensor<uint16_t> padded{TPosition::VECOUT, 135680 + ubShift, 128};
     GlobalTensor<int32_t> mapSource;
     mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -150,7 +151,7 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
     if (a.topkWeightType) {
         // Each short DMA still consumes one padded 32-byte source row.
         // Preserve the FP32 sum; never narrow dp through the BF16 buffer.
-        LocalTensor<float> paddedFp32{TPosition::VECOUT, 135680, 64};
+        LocalTensor<float> paddedFp32{TPosition::VECOUT, 135680 + ubShift, 64};
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
         SyncFunc<HardEvent::S_MTE3>();
         uint32_t lastRank = 0xffffffffU;
